@@ -3785,6 +3785,63 @@ class TestProfileConformance:
         assert item['status'] == 'kept_original'
         assert 'already meets the profile' in item['error_message']
 
+    def _search(self, fresh_db, monkeypatch, tmp_path, unmet):
+        """Run the encoder's quality search with HandBrake and ffmpeg faked:
+        VMAF 95 needs q20, where a sample is 3.2x the source's."""
+        import math
+        import re
+        import app.encoder as enc
+        import app.target_quality as tq
+        from app.scanner import scanner
+        monkeypatch.setattr(enc, 'db', fresh_db)
+        src = tmp_path / "lean.mp4"
+        src.write_bytes(b"o" * 1000)
+        qid = fresh_db.add_to_queue(file_path=str(src), root_id=1, profile_id=1,
+                                    current_specs={'codec': 'h264', 'bit_depth': 8},
+                                    target_specs={})
+        job = enc.EncodingJob(qid, {'name': 'p', 'codec': 'av1', 'encoder': 'svt_av1_10bit',
+                                    'quality': 28, 'container': 'mkv', 'target_vmaf': 95.0})
+        job._unmet = unmet
+        monkeypatch.setattr(scanner, '_probe_with_ffprobe',
+                            lambda p: {'duration': 600, 'width': 1280, 'height': 720})
+
+        def vmaf(q):
+            return 96 - (q - 15) * 0.2
+
+        class Proc:
+            def __init__(self, cmd, **k):
+                self.cmd, self.returncode, self.err = cmd, 0, ""
+                if 'HandBrakeCLI' in cmd[0] or '--quality' in cmd:
+                    q = int(cmd[cmd.index('--quality') + 1])
+                    out = cmd[cmd.index('-o') + 1]
+                    Path(out).write_bytes(b"e" * int(1000 * 4.5 * math.exp(-0.07 * (q - 15))))
+                elif '-lavfi' in cmd:
+                    q = int(re.search(r"enc_(\d+)_", cmd[cmd.index('-i') + 1]).group(1))
+                    self.err = f"VMAF score: {vmaf(q):.2f}\nXPSNR  y: 38.0"
+                else:                              # sample cut (stream copy)
+                    Path(cmd[-1]).write_bytes(b"s" * 1000)
+
+            def wait(self, timeout=None):
+                return 0
+
+            def communicate(self, timeout=None):
+                return "", self.err
+        monkeypatch.setattr(tq.subprocess, 'Popen', Proc)
+        outcome = job._run_target_quality()
+        return job, outcome, fresh_db.get_queue_item(qid)
+
+    def test_conversion_search_is_size_capped(self, fresh_db, monkeypatch, tmp_path):
+        job, outcome, item = self._search(fresh_db, monkeypatch, tmp_path, ['codec h264 → av1'])
+        assert outcome is None
+        assert job._tq_quality == 21 and item['tq_quality'] == 21
+        assert 'Quality capped by size' in job._notice_text()
+
+    def test_savings_search_is_not_size_capped(self, fresh_db, monkeypatch, tmp_path):
+        """On-profile files aren't capped — they're skipped for size instead."""
+        job, outcome, item = self._search(fresh_db, monkeypatch, tmp_path, [])
+        assert outcome == 'skip' and item['status'] == 'kept_original'
+        assert 'Quality capped' not in (job._notice_text() or '')
+
 
 class TestFilterArgs:
     """Profile filters: deinterlace + auto-crop under "filters", NLMeans
@@ -4124,6 +4181,26 @@ class TestLearnedStartQuality:
                 return "", "[Parsed_libvmaf_7] VMAF score: 93.51\nXPSNR  y: 38.1234 u: 40.0"
         monkeypatch.setattr(tq.subprocess, 'Popen', lambda *a, **k: P())
         assert tq.quality_scores('d', 'r', 1920, 1080, lambda p: None) == (93.51, 38.1234)
+
+    def test_xpsnr_scored_at_8_bit(self, monkeypatch):
+        """FFmpeg's 10-bit xpsnr returns 2-5 dB on some content (portrait
+        phone clips here) where 8-bit gives 29-37 and PSNR ~41; on normal
+        content the two agree within 0.6 dB. VMAF stays at 10-bit."""
+        import re
+        import app.target_quality as tq
+        seen = {}
+
+        class P:
+            def __init__(self, cmd, **k):
+                seen['graph'] = cmd[cmd.index('-lavfi') + 1]
+
+            def communicate(self, timeout=None):
+                return "", ""
+        monkeypatch.setattr(tq.subprocess, 'Popen', P)
+        tq.quality_scores('d', 'r', 1920, 1080, lambda p: None)
+        graph = seen['graph']
+        for label in re.search(r"\[(\w+)\]\[(\w+)\]xpsnr", graph).groups():
+            assert re.search(rf"format=yuv420p\[{label}\]", graph), graph
 
 
 class TestPresetDefault:

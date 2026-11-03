@@ -91,6 +91,10 @@ def quality_scores(distorted: Path, reference: Path, width: int, height: int,
     one decode (scaled to the reference size; both compared as 10-bit so bit
     depth doesn't skew it).
 
+    XPSNR alone is scored at 8-bit: FFmpeg's 10-bit xpsnr (N-121464 build)
+    returns 2-5 dB on some content — portrait phone clips here — where 8-bit
+    gives 29-37 and PSNR ~41; on normal content the two agree within 0.6 dB.
+
     Frames are paired by ORDER, not timestamp: libvmaf syncs on pts, and
     HandBrake re-times irregular source timestamps slightly, which paired
     neighbouring frames and dragged scores down (88.6 vs 92.7 measured).
@@ -99,7 +103,8 @@ def quality_scores(distorted: Path, reference: Path, width: int, height: int,
     graph = (f"[0:v]scale={width}:{height}:flags=bicubic,format=yuv420p10le,"
              f"setpts=N/(25*TB),split[d][d2];"
              f"[1:v]format=yuv420p10le,setpts=N/(25*TB),split[r][r2];"
-             f"[d][r]libvmaf=n_threads={threads};[d2][r2]xpsnr")
+             f"[d2]format=yuv420p[d8];[r2]format=yuv420p[r8];"
+             f"[d][r]libvmaf=n_threads={threads};[d8][r8]xpsnr")
     proc = subprocess.Popen(
         ["ffmpeg", "-hide_banner", "-i", str(distorted), "-i", str(reference),
          "-lavfi", graph, "-f", "null", "-"],
