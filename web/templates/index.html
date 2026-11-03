@@ -467,7 +467,7 @@
                 </div>
 
                 <p style="margin-top:12px;font-size:13px;color:var(--text-muted)">
-                    Files that DON'T meet their profile (wrong codec, or over its resolution/framerate/bitrate limits) are always converted at the profile's quality, and the result is kept even if it's bigger — the aim is one codec and one quality level across the library, not the smallest files. Use the profile's bitrate limit to bound their size. They also skip the "already efficient" check below.
+                    Files that DON'T meet their profile (wrong codec, or over its resolution/framerate/bitrate limits) are always converted at the profile's quality, and the result is kept even if it's bigger — the aim is one codec and one quality level across the library, not the smallest files. If reaching the target VMAF would make one more than 3× its source, it gets the best quality that stays within 3× instead. Use the profile's bitrate limit to bound their size. They also skip the "already efficient" check below.
                 </p>
 
                 <!-- Skip already-efficient sources -->

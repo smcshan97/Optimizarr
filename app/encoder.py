@@ -720,8 +720,12 @@ class EncodingJob:
             progress=lambda pct: db.update_queue_item(self.queue_item_id,
                                                       phase_progress=round(pct, 1)),
             # Must convert anyway (doesn't meet the profile)? Same target as
-            # every other file, whatever the size.
-            convert=bool(self._unmet))
+            # every other file, whatever the size — up to the sanity ratio,
+            # past which the finished encode would be thrown away. (The
+            # samples are video only, so this is a little stricter than the
+            # whole-file check.)
+            convert=bool(self._unmet),
+            max_ratio=CONVERSION_SANITY_RATIO if self._unmet else None)
         if self._manually_stopped:
             return None
         if not result:
@@ -731,7 +735,16 @@ class EncodingJob:
         self._tq_quality = int(result['quality'])
         db.update_queue_item(self.queue_item_id, tq_quality=self._tq_quality,
                              tq_vmaf=result['vmaf'], tq_xpsnr=result.get('xpsnr'))
-        if not result['met_target']:
+        if result.get('size_capped'):
+            how = f", capped at {CONVERSION_SANITY_RATIO:g}x the source's size"
+            self._note(f"Quality capped by size — VMAF {result['vmaf'] or 0:.1f} instead of "
+                       f"{target:g}; reaching it would make the file over "
+                       f"{CONVERSION_SANITY_RATIO:g}x its size")
+        elif result.get('plateau'):
+            how = ", source's quality ceiling"
+            self._note(f"VMAF {result['vmaf'] or 0:.1f} instead of {target:g} — the "
+                       f"source's own quality is the limit; better settings only grew the file")
+        elif not result['met_target']:
             how = ", best reachable"
         else:
             how = ""

@@ -13,7 +13,7 @@ Recorded in `docs/adr/0001-uniform-library-over-smaller-files.md`; terms are def
 
 Two kinds of source, two questions:
 
-- **Off-profile** (`scanner.unmet_targets` non-empty): convert it at the profile's quality, whatever the size. Bound size with the profile's `max_bitrate_kbps`, not with growth relative to the source. Only `encoder.CONVERSION_SANITY_RATIO` (an implausible blow-up = broken encode) rejects one.
+- **Off-profile** (`scanner.unmet_targets` non-empty): convert it at the profile's quality, whatever the size. Bound size with the profile's `max_bitrate_kbps`, not with growth relative to the source. Only `encoder.CONVERSION_SANITY_RATIO` (an implausible blow-up = broken encode) rejects one; the quality search keeps a conversion under it by backing the quality off (size-capped conversion, ADR-0002).
 - **On-profile** (`unmet_targets` empty): already uniform, so the only question is savings. Replace it only when the encode is ≥ `min_savings_percent` smaller; the low-bits-per-pixel pre-flight skip applies here only.
 
 Upscale/3D jobs (`self._preprocessed`) are exempt from size rules — growth is their point.
@@ -24,7 +24,7 @@ Find each by grepping the name; read the surrounding comment, which records the 
 
 - `scanner.unmet_targets`, `profile_targets`, `BITRATE_HEADROOM` — what "off-profile" means.
 - `encoder.py` — pre-flight low-bpp skip (`_low_bitrate_skip_reason`), the target-quality skip after the search, and the post-encode "Keep the original if the encode isn't worth it" block.
-- `target_quality.search(convert=...)` — conversions never stop the search early for size.
+- `target_quality.search(convert=..., max_ratio=...)` — conversions never stop the search early for size, but are size-capped at `CONVERSION_SANITY_RATIO` and stop at a quality plateau (`PLATEAU_VMAF_PER_DOUBLING`, ADR-0002).
 - `queue_maintenance.recheck_finished` + `CONFORMANCE_POLICY` — re-queues finished files that are off-profile.
 
 ## Checklist for a rule change

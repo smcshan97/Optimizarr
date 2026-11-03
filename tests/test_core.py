@@ -4027,6 +4027,71 @@ class TestConversionSearch:
         assert r['quality'] == 15 and not r['met_target']
         assert len(calls) <= 3
 
+    def test_plateau_stops_at_the_cheaper_point(self):
+        """Lean H.264 source (shape of a real search here: 94.45 @ q18 / 323%,
+        94.91 @ q15 / 424%): below the target, each step buys a fraction of a
+        VMAF point for a much bigger file. The search stops at the plateau and
+        keeps the cheaper of the two points instead of sliding to q15."""
+        import math
+        from app.target_quality import search
+
+        def ev(q):
+            return 94.91 - (q - 15) * 0.153, 4.24 * math.exp(-0.09 * (q - 15)), 30.0
+        r = search(ev, 15, 55, 28, target=95.0, convert=True)
+        assert r['plateau'] and not r['met_target']
+        assert r['quality'] == 19
+
+    def test_steep_curve_is_not_a_plateau(self):
+        from app.target_quality import search
+        r = search(self._measured, 15, 55, 28, target=95.0, convert=True)
+        assert not r['plateau'] and r['quality'] == 39
+
+    def test_conversion_capped_at_max_ratio(self):
+        """The target is met only at 3.2x the source: the quality backs off to
+        the best point that stays within max_ratio, so the full encode isn't
+        one the sanity check would throw away."""
+        import math
+        from app.target_quality import search
+
+        def ev(q):
+            return 96 - (q - 15) * 0.2, 4.5 * math.exp(-0.07 * (q - 15)), 30.0
+        r = search(ev, 15, 55, 28, target=95.0, convert=True, max_ratio=3.0)
+        assert r['size_capped'] and not r['met_target']
+        assert r['quality'] == 21 and r['size_ratio'] <= 3.0
+        assert len(r['evaluations']) <= 4
+
+    def test_size_cap_searches_up_when_nothing_seen_fits(self):
+        import math
+        from app.target_quality import search
+        calls = []
+
+        def ev(q):
+            calls.append(q)
+            return 95.5 - (q - 15) * 0.5, 6 * math.exp(-0.07 * (q - 15)), 30.0
+        r = search(ev, 15, 55, 16, target=95.0, convert=True, max_ratio=3.0)
+        assert r['size_capped'] and r['quality'] == 25
+        assert r['size_ratio'] <= 3.0
+        assert len(calls) <= 4
+
+    def test_size_cap_stays_inside_the_range(self):
+        """Too big even at the smallest-output end: settle there, never
+        evaluate past it."""
+        from app.target_quality import search
+        calls = []
+
+        def ev(q):
+            calls.append(q)
+            return 96.0, 5.0, 30.0
+        r = search(ev, 15, 55, 54, target=95.0, convert=True, max_ratio=3.0)
+        assert r['size_capped'] and r['quality'] == 55
+        assert max(calls) <= 55
+
+    def test_within_max_ratio_is_untouched(self):
+        from app.target_quality import search
+        r = search(self._curve, 15, 55, 28, target=95.0, convert=True, max_iter=8,
+                   max_ratio=3.0)
+        assert r['met_target'] and r['quality'] == 26 and not r['size_capped']
+
 
 class TestLearnedStartQuality:
     """The quality search starts where similar finished files ended."""

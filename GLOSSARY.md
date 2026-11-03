@@ -42,6 +42,14 @@ _Avoid_: CRF (one encoder's scale), bitrate
 Re-encoding an off-profile file onto its profile. Kept even when the result is bigger.
 _Avoid_: transcode, migration
 
+**Size-capped conversion**:
+A conversion encoded at the best quality that stays within 3x the source's size, because reaching the target VMAF would have gone past it (ADR-0002).
+_Avoid_: don't grow (the rejected rule that capped conversions at the source's size)
+
+**Quality plateau**:
+Where, short of the target VMAF, better quality buys almost no score for a much bigger file. The source's own quality is the limit; the search stops at the cheaper point.
+_Avoid_: ceiling (a profile limit), best reachable
+
 **Savings encode**:
 Re-encoding an on-profile file only to make it smaller. Kept only when it saves at least the minimum savings.
 _Avoid_: optimization, shrink

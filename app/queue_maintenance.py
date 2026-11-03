@@ -63,7 +63,9 @@ MAX_FINISHED_CHECKS_PER_PASS = 25
 # Bumped when the rule for keeping a conversion changes, so finished files
 # that were kept as the original under the old rule get one more pass.
 # 2: conversions may grow (uniform library) instead of a 10% cap.
-CONFORMANCE_POLICY = 2
+# 3: past 3x the source, a conversion is size-capped instead of kept as the
+#    original; the quality search stops at a plateau (ADR-0002).
+CONFORMANCE_POLICY = 3
 
 # Setting recording the CONFORMANCE_POLICY that cached quality searches on
 # waiting rows were made under.

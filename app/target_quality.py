@@ -134,6 +134,60 @@ def _run(cmd: list, register: Callable, timeout: int) -> int:
 DEFAULT_VMAF_SLOPE = 0.25
 MAX_FIRST_STEP = 12
 
+# Below the target, a step that buys less than this many VMAF points per
+# doubling of the output — and under one point in all — is the source's own
+# ceiling: lean H.264 makes VMAF demand its blocking and noise back, so better
+# quality only buys file size. Measured on this library's searches (629 pairs
+# of failing points near the target): median ~3 points per doubling, the
+# bottom 13% under 1.5; the "grew 3x" conversions sat at 1.1-1.6.
+PLATEAU_VMAF_PER_DOUBLING = 1.5
+PLATEAU_MAX_GAIN = 1.0
+
+# ln(size) lost per quality step, assumed until the size search has two
+# points (measured here: quartiles 0.062 / 0.069 / 0.077).
+DEFAULT_SIZE_SLOPE = 0.07
+SIZE_CAP_ITERATIONS = 3
+
+
+def _plateau(older: Tuple, newer: Tuple) -> bool:
+    """Whether going from ``older`` to the bigger ``newer`` (both short of the
+    target) bought too little VMAF for its size."""
+    gain = newer[0] - older[0]
+    if older[1] <= 0 or newer[1] <= older[1]:
+        return False
+    return gain < PLATEAU_MAX_GAIN and gain / math.log2(newer[1] / older[1]) < PLATEAU_VMAF_PER_DOUBLING
+
+
+def _cap_size(evaluate: Callable, seen: Dict, chosen: int, hi: int,
+              max_ratio: float) -> int:
+    """Best quality (smallest q above ``chosen``) whose predicted size stays
+    within ``max_ratio``. ln(size) is close to linear in q, so each guess is
+    interpolated between the nearest over- and under-cap points. Falls back
+    to the smallest output seen when none fits within the budget."""
+    for _ in range(SIZE_CAP_ITERATIONS + 1):
+        over = max(q for q in seen if seen[q][1] > max_ratio)
+        under = [q for q in seen if q > over and seen[q][1] <= max_ratio]
+        if under and min(under) - over <= 1:
+            return min(under)
+        if over >= hi:
+            break
+        r_over = math.log(seen[over][1])
+        if under:
+            u = min(under)
+            slope = (r_over - math.log(seen[u][1])) / (u - over)
+        else:
+            u, slope = hi + 1, DEFAULT_SIZE_SLOPE
+        guess = over + math.ceil((r_over - math.log(max_ratio)) / max(slope, 1e-6))
+        guess = max(over + 1, min(u - 1, hi, guess))
+        if guess in seen or _ == SIZE_CAP_ITERATIONS:
+            break
+        res = evaluate(guess)
+        if res is None:
+            break
+        seen[guess] = res
+    fits = [q for q in seen if q > chosen and seen[q][1] <= max_ratio]
+    return min(fits) if fits else max(seen)
+
 
 def _next_guess(seen: Dict, best_ok: Optional[int], worst_fail: Optional[int],
                 lo: int, hi: int, target: float) -> int:
@@ -167,7 +221,8 @@ def _next_guess(seen: Dict, best_ok: Optional[int], worst_fail: Optional[int],
 def search(evaluate: Callable[[int], Optional[Tuple]],
            lo: int, hi: int, start: int, target: float,
            max_iter: int = MAX_ITERATIONS,
-           convert: bool = False) -> Dict:
+           convert: bool = False,
+           max_ratio: Optional[float] = None) -> Dict:
     """Largest quality value whose VMAF >= ``target``.
 
     ``evaluate(q)`` returns (vmaf, size_ratio[, xpsnr]) or None on failure.
@@ -180,11 +235,19 @@ def search(evaluate: Callable[[int], Optional[Tuple]],
     ``convert``: the file is converted whatever its size (it doesn't meet
     its profile), so the search never gives up early just because the
     output is already bigger than the source.
+
+    Short of the target, a step that buys little VMAF for a lot of size
+    (_plateau) ends the search at the cheaper point: ``plateau`` in the
+    result. ``max_ratio``: the chosen point's predicted size must stay within
+    this multiple of the source, so the quality backs off until it does
+    (``size_capped``) instead of running a full encode that would be thrown
+    away.
     """
     seen: Dict[int, Tuple[float, float]] = {}
     start = max(lo, min(hi, start))
     best_ok: Optional[int] = None      # largest q meeting the target
     worst_fail: Optional[int] = None   # smallest q missing it
+    plateau_at: Optional[int] = None
     q = start
     for _ in range(max_iter):
         if q in seen:
@@ -196,6 +259,10 @@ def search(evaluate: Callable[[int], Optional[Tuple]],
         if res[0] >= target:
             best_ok = q if best_ok is None else max(best_ok, q)
         else:
+            if (best_ok is None and worst_fail is not None and q < worst_fail
+                    and _plateau(seen[worst_fail], res)):
+                plateau_at = worst_fail
+                break
             worst_fail = q if worst_fail is None else min(worst_fail, q)
         low = best_ok if best_ok is not None else lo - 1
         high = worst_fail if worst_fail is not None else hi + 1
@@ -211,14 +278,22 @@ def search(evaluate: Callable[[int], Optional[Tuple]],
         if worst_fail is None and q == hi:
             break                       # even the smallest passes
         q = _next_guess(seen, best_ok, worst_fail, lo, hi, target)
-    if best_ok is None:
+    if plateau_at is not None:
+        chosen = plateau_at
+    elif best_ok is None:
         chosen = min(seen) if seen else start          # closest we could get
     else:
         chosen = best_ok
+    size_capped = False
+    if max_ratio and chosen in seen and seen[chosen][1] > max_ratio:
+        chosen = _cap_size(evaluate, seen, chosen, hi, max_ratio)
+        size_capped = True
     res = seen.get(chosen, (None, None))
     return {"quality": chosen, "vmaf": res[0], "size_ratio": res[1],
             "xpsnr": res[2] if len(res) > 2 else None,
-            "met_target": best_ok is not None, "evaluations": seen}
+            "met_target": res[0] is not None and res[0] >= target,
+            "plateau": plateau_at is not None, "size_capped": size_capped,
+            "evaluations": seen}
 
 
 def find_quality(*, source: str, duration: float, width: int, height: int,
@@ -226,7 +301,8 @@ def find_quality(*, source: str, duration: float, width: int, height: int,
                  encode_sample: Callable[[Path, int, Path], bool],
                  register: Callable,
                  progress: Callable[[float], None],
-                 convert: bool = False) -> Optional[Dict]:
+                 convert: bool = False,
+                 max_ratio: Optional[float] = None) -> Optional[Dict]:
     """Run the whole search for one file. None = not applicable / failed
     (the caller then encodes with the profile's own quality)."""
     rng = quality_range(hb_encoder)
@@ -265,7 +341,7 @@ def find_quality(*, source: str, duration: float, width: int, height: int,
             return vmaf, out_bytes / ref_bytes, xpsnr
 
         result = search(evaluate, rng[0], rng[1], start_quality, target,
-                        convert=convert)
+                        convert=convert, max_ratio=max_ratio)
         if not result["evaluations"]:
             return None
         progress(100.0)

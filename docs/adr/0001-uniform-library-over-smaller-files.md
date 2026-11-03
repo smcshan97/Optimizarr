@@ -1,6 +1,6 @@
 # Uniform library over smaller files
 
-Optimizarr's goal is uniformity (every file on its profile's codec, ceilings and quality level), not the smallest possible files. So a conversion is kept even when it comes out bigger, and its quality is never lowered to keep it the same size; the profile's bitrate ceiling is the only size bound, and only an implausible blow-up (more than 3x the source) is discarded as a broken encode. Minimum savings applies only to savings encodes of files already on-profile.
+Optimizarr's goal is uniformity (every file on its profile's codec, ceilings and quality level), not the smallest possible files. So a conversion is kept even when it comes out bigger, and its quality is never lowered to keep it the same size (past 3x it is, see ADR-0002); the profile's bitrate ceiling is the only size bound, and only an implausible blow-up (more than 3x the source) is discarded as a broken encode. Minimum savings applies only to savings encodes of files already on-profile.
 
 ## Considered Options
 
