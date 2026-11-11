@@ -273,6 +273,14 @@ def _current_file(path: str) -> Optional[str]:
     return None
 
 
+def conformance_stamp(profile: Dict) -> str:
+    """What a finished row's conformance_checked holds once it has been
+    judged against ``profile`` under the current policy."""
+    from app.scanner import profile_targets
+    return json.dumps({**profile_targets(profile), "policy": CONFORMANCE_POLICY},
+                      sort_keys=True)
+
+
 def recheck_finished(scanner, cache: Dict, budget: int = MAX_FINISHED_CHECKS_PER_PASS) -> int:
     """Re-queue finished files that don't meet their profile now.
 
@@ -291,7 +299,7 @@ def recheck_finished(scanner, cache: Dict, budget: int = MAX_FINISHED_CHECKS_PER
         if not profile:
             continue
         targets = profile_targets(profile)
-        stamp = json.dumps({**targets, "policy": CONFORMANCE_POLICY}, sort_keys=True)
+        stamp = conformance_stamp(profile)
         if item.get("conformance_checked") == stamp:
             continue
         path = _current_file(item.get("file_path") or "")

@@ -1513,11 +1513,16 @@ class EncodingJob:
                 msg = (f"Kept original — re-encode was {change:+.1f}% "
                        f"({new_size / 1024**2:.0f} MB vs {original_size / 1024**2:.0f} MB); "
                        f"source {rule}")
+                # Judged just now under the current policy: without the stamp
+                # the conformance sweep re-queued it at once, and the cached
+                # quality made the same encode with the same result.
+                from app.queue_maintenance import conformance_stamp
                 db.update_queue_item(
                     self.queue_item_id, status='kept_original', progress=100.0,
                     phase=None, phase_progress=0.0, phase_eta_seconds=0,
                     eta_seconds=0, current_fps=0, error_message=msg,
                     notice=self._notice_text(),
+                    conformance_checked=conformance_stamp(self.profile),
                     completed_at=utc_now().strftime('%Y-%m-%d %H:%M:%S'))
                 optimizarr_logger.app_logger.info("%s: %s", input_path.name, msg)
                 from app.devlog import devlog

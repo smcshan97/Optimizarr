@@ -3780,6 +3780,20 @@ class TestProfileConformance:
         assert "doesn't meet the profile (codec h264 → av1)" in item['error_message']
         assert src.read_bytes() == b"o" * 1000
 
+    def test_kept_conversion_not_requeued_by_next_sweep(self, fresh_db, monkeypatch, tmp_path):
+        """The encoder just judged it under the current policy: the sweep
+        re-queuing it re-ran the same encode with the cached quality for the
+        same result (each such file here was encoded twice, one five times)."""
+        from app import queue_maintenance as qm
+        src, item = self._finalize(fresh_db, monkeypatch, tmp_path, 3100, ['codec h264 → av1'])
+        assert item['status'] == 'kept_original'
+        monkeypatch.setattr(qm, 'db', fresh_db)
+        monkeypatch.setattr(fresh_db, 'get_profile', lambda pid: {'name': 'P', 'codec': 'av1',
+                                                                  'container': 'mkv'})
+        sc = TestQueueMaintenance._FakeScanner({'codec': 'h264', 'height': 720, 'framerate': 30})
+        assert qm.recheck_finished(sc, {}) == 0
+        assert fresh_db.get_queue_item(item['id'])['status'] == 'kept_original'
+
     def test_conforming_source_still_needs_savings(self, fresh_db, monkeypatch, tmp_path):
         src, item = self._finalize(fresh_db, monkeypatch, tmp_path, 980, [])
         assert item['status'] == 'kept_original'
