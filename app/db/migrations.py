@@ -110,6 +110,12 @@ def _m12_scan_root_organize_companions(cursor):
     _add_column(cursor, "scan_roots", "organize_companions", "BOOLEAN DEFAULT 0")
 
 
+def _m13_queue_tq_size_ratio(cursor):
+    # The quality search's predicted output/source size, kept with the
+    # quality it was made for: the post-encode sanity check trusts it.
+    _add_column(cursor, "queue", "tq_size_ratio", "REAL")
+
+
 MIGRATIONS = [
     (1, "users.token_version", _m1_token_version),
     (2, "drop unused sessions/api_keys tables", _m2_drop_unused_auth_tables),
@@ -123,6 +129,7 @@ MIGRATIONS = [
     (10, "content classification + quiz labels", _m10_content_classification),
     (11, "profiles.denoise (split out of filters)", _m11_profile_denoise),
     (12, "scan_roots.organize_companions", _m12_scan_root_organize_companions),
+    (13, "queue.tq_size_ratio", _m13_queue_tq_size_ratio),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

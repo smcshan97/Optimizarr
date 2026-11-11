@@ -204,7 +204,7 @@ def update_queue_item(
         if 'profile_id' in update_data:
             # A different profile means a different encoder/target — the
             # cached target-quality result no longer applies.
-            update_data.update(tq_quality=None, tq_vmaf=None)
+            update_data.update(tq_quality=None, tq_vmaf=None, tq_size_ratio=None)
         db.update_queue_item(item_id, **update_data)
         
         return MessageResponse(message=f"Queue item {item_id} updated")

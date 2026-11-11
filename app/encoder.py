@@ -41,6 +41,12 @@ def min_savings_percent() -> float:
 # this library peak around 1.8x (lean H.264 at the profile's quality).
 CONVERSION_SANITY_RATIO = 3.0
 
+# A conversion past CONVERSION_SANITY_RATIO is still a working encode when
+# the quality search predicted it within the ratio and it landed within this
+# multiple of the prediction. Measured on 71 encodes here predicted at 1.5x
+# or more: final/predicted median 0.99, 90th percentile 1.29, worst 1.57.
+PREDICTION_MISS_RATIO = 1.6
+
 
 # Finished quality searches needed before their median replaces the
 # profile's own quality as the next search's starting point.
@@ -734,7 +740,8 @@ class EncodingJob:
             return None
         self._tq_quality = int(result['quality'])
         db.update_queue_item(self.queue_item_id, tq_quality=self._tq_quality,
-                             tq_vmaf=result['vmaf'], tq_xpsnr=result.get('xpsnr'))
+                             tq_vmaf=result['vmaf'], tq_xpsnr=result.get('xpsnr'),
+                             tq_size_ratio=result.get('size_ratio'))
         if result.get('size_capped'):
             how = f", capped at {CONVERSION_SANITY_RATIO:g}x the source's size"
             self._note(f"Quality capped by size — VMAF {result['vmaf'] or 0:.1f} instead of "
@@ -1497,10 +1504,20 @@ class EncodingJob:
         if not self._preprocessed and original_size > 0:
             change = (new_size - original_size) / original_size * 100
             if self._unmet:
-                rejected = new_size > original_size * CONVERSION_SANITY_RATIO
+                ratio = new_size / original_size
+                predicted = (db.get_queue_item(self.queue_item_id) or {}).get('tq_size_ratio')
+                # The samples predict size from 30 s of video, so a file the
+                # search placed under the ratio can land a little over it.
+                # That matches the prediction — only a result far past it
+                # (or past the ratio with no prediction) is a broken encode.
+                foreseen = (predicted is not None and predicted <= CONVERSION_SANITY_RATIO
+                            and ratio <= predicted * PREDICTION_MISS_RATIO)
+                rejected = ratio > CONVERSION_SANITY_RATIO and not foreseen
                 rule = (f"doesn't meet the profile ({'; '.join(self._unmet)}), but more "
-                        f"than {CONVERSION_SANITY_RATIO:g}x its size means the encode "
-                        f"went wrong")
+                        f"than {CONVERSION_SANITY_RATIO:g}x its size"
+                        + (f" and {ratio / predicted:.1f}x what the quality search predicted"
+                           if predicted else "")
+                        + " means the encode went wrong")
             else:
                 min_pct = min_savings_percent()
                 rejected = savings < original_size * (min_pct / 100.0)

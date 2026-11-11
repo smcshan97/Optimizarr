@@ -12,4 +12,8 @@ Both cases are lean, low-bitrate H.264 sources. VMAF scores fidelity to the sour
 
 ## Consequences
 
-A size-capped or plateaued conversion lands below the target VMAF (typically by under 1 point, a fraction of a just-noticeable difference) and says so in the row's notice. The sample size ratio is video only, so the cap is slightly stricter than the whole-file 3x check. Bumped `CONFORMANCE_POLICY` to 3 so the files kept as the original under the old rule are retried, and cached quality searches are redone.
+A size-capped or plateaued conversion lands below the target VMAF (typically by under 1 point, a fraction of a just-noticeable difference) and says so in the row's notice. The cap is a prediction from samples and can land past 3x (see below). Bumped `CONFORMANCE_POLICY` to 3 so the files kept as the original under the old rule are retried, and cached quality searches are redone.
+
+## Trusting the prediction (policy 4)
+
+The cap is a prediction from three 10-second samples. Measured on 71 encodes here predicted at 1.5x or more, the final file was 0.99x the prediction at the median, 1.29x at the 90th percentile and 1.57x at worst. Three conversions predicted at 2.6-3.0x landed at 3.12-3.18x and were thrown away as "broken" although they were exactly what the search expected. So a conversion past 3x is now kept when the search predicted it within 3x and it landed within 1.6x of that prediction (`PREDICTION_MISS_RATIO`); only a result past both, or past 3x with no prediction, is discarded. The prediction is stored on the queue row (`tq_size_ratio`) with the quality it belongs to. Capping the search lower (2.7x) was rejected: it lowers quality on every near-cap file and still discards about 1 in 10. The worst case kept is about 4.8x the source.

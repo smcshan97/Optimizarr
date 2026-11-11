@@ -3755,7 +3755,7 @@ class TestProfileConformance:
         nvenc = self._cmd(monkeypatch, encoder='nvenc_h265', max_bitrate_kbps=5000)
         assert '--encopts' not in nvenc
 
-    def _finalize(self, fresh_db, monkeypatch, tmp_path, new_bytes, unmet):
+    def _finalize(self, fresh_db, monkeypatch, tmp_path, new_bytes, unmet, predicted=None):
         import app.encoder as enc
         monkeypatch.setattr(enc, 'db', fresh_db)
         src = tmp_path / "ep.mkv"
@@ -3763,6 +3763,8 @@ class TestProfileConformance:
         out = tmp_path / "ep_optimized.mkv"
         out.write_bytes(b"e" * new_bytes)
         job, qid = TestDestinationCollision._job(None, enc, fresh_db, src)
+        if predicted is not None:
+            fresh_db.update_queue_item(qid, tq_quality=20, tq_size_ratio=predicted)
         job._unmet = unmet
         job._finalize_encoding()
         return src, fresh_db.get_queue_item(qid)
@@ -3779,6 +3781,30 @@ class TestProfileConformance:
         assert item['status'] == 'kept_original'
         assert "doesn't meet the profile (codec h264 → av1)" in item['error_message']
         assert src.read_bytes() == b"o" * 1000
+
+    def test_conversion_past_3x_kept_when_search_predicted_it(self, fresh_db, monkeypatch, tmp_path):
+        """Samples predicted 2.9x, the file landed at 3.15x: consistent with
+        the search, so not a broken encode (three such conversions here were
+        thrown away at 3.12-3.18x after predictions of 2.6-3.0x)."""
+        src, item = self._finalize(fresh_db, monkeypatch, tmp_path, 3150,
+                                   ['codec h264 → av1'], predicted=2.9)
+        assert item['status'] == 'completed'
+        assert src.read_bytes() == b"e" * 3150
+
+    def test_conversion_far_past_its_prediction_is_broken(self, fresh_db, monkeypatch, tmp_path):
+        """Over 3x and 1.75x what the samples predicted — past the worst miss
+        measured here (1.57x): still treated as a broken encode."""
+        src, item = self._finalize(fresh_db, monkeypatch, tmp_path, 3500,
+                                   ['codec h264 → av1'], predicted=2.0)
+        assert item['status'] == 'kept_original'
+        assert src.read_bytes() == b"o" * 1000
+
+    def test_prediction_over_3x_does_not_excuse_it(self, fresh_db, monkeypatch, tmp_path):
+        """Nothing fit under the cap, so the search settled above it: the
+        sanity ratio applies as before."""
+        _, item = self._finalize(fresh_db, monkeypatch, tmp_path, 3300,
+                                 ['codec h264 → av1'], predicted=3.4)
+        assert item['status'] == 'kept_original'
 
     def test_kept_conversion_not_requeued_by_next_sweep(self, fresh_db, monkeypatch, tmp_path):
         """The encoder just judged it under the current policy: the sweep
@@ -3965,6 +3991,17 @@ class TestFinishedConformanceSweep:
         fresh_db.update_queue_item(item, status='kept_original')
         assert qm.recheck_finished(sc, {}) == 0          # no loop
         assert sc.calls == 1
+
+    def test_requeued_file_redoes_its_quality_search(self, fresh_db, monkeypatch, tmp_path):
+        """Re-queued because the rule changed: the cached search was made
+        under the old one (and has no size prediction), so it is dropped."""
+        qm, _ = self._setup(fresh_db, monkeypatch)
+        item, _ = self._finished(fresh_db, tmp_path, "c.mp4", status='kept_original')
+        fresh_db.update_queue_item(item, tq_quality=17, tq_vmaf=94.1, tq_xpsnr=23.6)
+        sc = self._scanner({'codec': 'h264', 'height': 720, 'framerate': 30})
+        assert qm.recheck_finished(sc, {}) == 1
+        row = fresh_db.get_queue_item(item)
+        assert row['tq_quality'] is None and row['tq_size_ratio'] is None
 
     def test_on_profile_stamped_not_reprobed(self, fresh_db, monkeypatch, tmp_path):
         qm, _ = self._setup(fresh_db, monkeypatch)

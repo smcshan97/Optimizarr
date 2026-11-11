@@ -13,7 +13,7 @@ Recorded in `docs/adr/0001-uniform-library-over-smaller-files.md`; terms are def
 
 Two kinds of source, two questions:
 
-- **Off-profile** (`scanner.unmet_targets` non-empty): convert it at the profile's quality, whatever the size. Bound size with the profile's `max_bitrate_kbps`, not with growth relative to the source. Only `encoder.CONVERSION_SANITY_RATIO` (an implausible blow-up = broken encode) rejects one; the quality search keeps a conversion under it by backing the quality off (size-capped conversion, ADR-0002).
+- **Off-profile** (`scanner.unmet_targets` non-empty): convert it at the profile's quality, whatever the size. Bound size with the profile's `max_bitrate_kbps`, not with growth relative to the source. Only `encoder.CONVERSION_SANITY_RATIO` (an implausible blow-up = broken encode) rejects one; the quality search keeps a conversion under it by backing the quality off (size-capped conversion, ADR-0002), and a result past it that matches the search's stored prediction (`queue.tq_size_ratio`, within `PREDICTION_MISS_RATIO`) is kept.
 - **On-profile** (`unmet_targets` empty): already uniform, so the only question is savings. Replace it only when the encode is ≥ `min_savings_percent` smaller; the low-bits-per-pixel pre-flight skip applies here only.
 
 Upscale/3D jobs (`self._preprocessed`) are exempt from size rules — growth is their point.

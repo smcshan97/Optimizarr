@@ -65,7 +65,8 @@ MAX_FINISHED_CHECKS_PER_PASS = 25
 # 2: conversions may grow (uniform library) instead of a 10% cap.
 # 3: past 3x the source, a conversion is size-capped instead of kept as the
 #    original; the quality search stops at a plateau (ADR-0002).
-CONFORMANCE_POLICY = 3
+# 4: past 3x is kept when the quality search predicted it (ADR-0002).
+CONFORMANCE_POLICY = 4
 
 # Setting recording the CONFORMANCE_POLICY that cached quality searches on
 # waiting rows were made under.
@@ -321,6 +322,9 @@ def recheck_finished(scanner, cache: Dict, budget: int = MAX_FINISHED_CHECKS_PER
             file_size_bytes=size, duration_seconds=specs.get("duration", 0),
             upscale_plan=plan, error_message=None, retry_count=0,
             retry_after=None, completed_at=None, phase=None, phase_progress=0.0,
+            # A rule or profile change brought it back, so a search made
+            # under the old one isn't reused.
+            tq_quality=None, tq_vmaf=None, tq_xpsnr=None, tq_size_ratio=None,
             estimated_savings_bytes=scanner._estimate_savings(
                 size, specs.get("codec", "unknown"), targets.get("codec", "unknown"),
                 current_specs=specs, profile=profile, upscale_plan=plan,
@@ -346,7 +350,8 @@ def reset_stale_quality_searches() -> int:
     cleared = 0
     for item in db.get_queue_items():
         if item.get("status") in _WAITING and item.get("tq_quality") is not None:
-            db.update_queue_item(item["id"], tq_quality=None, tq_vmaf=None, tq_xpsnr=None)
+            db.update_queue_item(item["id"], tq_quality=None, tq_vmaf=None, tq_xpsnr=None,
+                                 tq_size_ratio=None)
             cleared += 1
     db.set_setting(TQ_POLICY_SETTING, str(CONFORMANCE_POLICY))
     if cleared:
