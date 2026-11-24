@@ -208,6 +208,7 @@ class ScanRootCreate(BaseModel):
     # Move loose videos and their companion files (funscripts, subtitles,
     # art) into a folder named after the video — see app/organizer.py.
     organize_companions: bool = False
+    optimize_photos: bool = False
 
 
 class ScanRootResponse(BaseModel):
@@ -233,6 +234,7 @@ class ScanRootResponse(BaseModel):
     stereo_convergence: Optional[float] = 0.5
     stereo_depth_model: Optional[str] = "Any_V2_S"
     organize_companions: Optional[bool] = False
+    optimize_photos: Optional[bool] = False
     # Set when Sonarr/Radarr manage this library (organizer stays off)
     external_connection_id: Optional[int] = None
     # Folder-watch state (eye toggle)

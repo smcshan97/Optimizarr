@@ -73,9 +73,12 @@ async def list_queue(
     dir: Optional[str] = None,
     page: Optional[int] = Query(None, ge=1),
     page_size: Optional[int] = Query(None, ge=1, le=500),
+    kind: Optional[str] = None,
     current_user: dict = Depends(get_current_user)
 ):
     """Get queue items with optional pagination, filtering, and sorting.
+
+    ``kind`` ('photo' / 'video') shows only photos or only videos.
 
     When ``page`` is provided, returns a paginated envelope::
 
@@ -99,6 +102,7 @@ async def list_queue(
                 sort_dir=dir or 'asc',
                 page=page,
                 page_size=page_size or 50,
+                kind=kind,
             )
             _attach_eta(env)
             return env
@@ -128,6 +132,10 @@ def _attach_eta(envelope: dict):
         # overwrite that with a history-based estimate.
         if item.get('status') == 'processing' and (item.get('eta_seconds') or 0) > 0:
             continue
+        if item.get('media_kind') == 'photo':
+            from app.photos import PHOTO_SECONDS_ESTIMATE
+            item['eta_seconds'] = max(1, round(PHOTO_SECONDS_ESTIMATE))
+            continue
         est = estimate_item_seconds(item, speed_stats)
         if est is None:
             continue
@@ -155,6 +163,10 @@ def compute_pending_eta(speed_stats: Optional[dict] = None) -> tuple:
     unknown = 0
     # Plain encodes aggregate cleanly by codec — one SQL group per codec.
     for group in db.get_pending_duration_by_codec():
+        if group['codec'] == 'jpegxl':          # photos: no duration, ~constant cost
+            from app.photos import PHOTO_SECONDS_ESTIMATE
+            total_eta += (group['unknown_count'] or 0) * PHOTO_SECONDS_ESTIMATE
+            continue
         unknown += group['unknown_count'] or 0
         if group.get('preprocessed'):
             continue

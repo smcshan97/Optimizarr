@@ -166,9 +166,10 @@ class FolderWatcher:
         from app.scanner import profile_targets
         target_specs = profile_targets(profile)
 
+        from app.photos import is_live_photo_clip
         queued_count = 0
         for file_path in sorted(new_files):
-            if file_path in queued_paths:
+            if file_path in queued_paths or is_live_photo_clip(file_path):
                 continue
 
             try:

@@ -66,6 +66,24 @@ _Avoid_: kept original, ignored
 A file taken out of rotation because the source itself is damaged or unreadable.
 _Avoid_: failed, broken
 
+## Photos
+
+**Photo**:
+A JPEG or PNG still image in a library that has photo optimization switched on. HEIC, GIF, editing files (PSD, XCF) and artwork are not photos in this sense and are left as they are.
+_Avoid_: image, picture (both also cover the formats that are left alone)
+
+**Artwork**:
+An image that belongs to a video — a companion file, or a standard player name such as `poster.jpg`, `fanart.jpg` or `folder.jpg`. Players look for it by name and format, so it is never converted.
+_Avoid_: cover, thumbnail
+
+**Live Photo clip**:
+A `.MOV` sitting next to a photo of the same name (`IMG_1234.MOV` beside `IMG_1234.HEIC`). It is part of the photo, not a video of the library, so it is never encoded or organized, and its photo is still a photo.
+_Avoid_: companion file (that is a file belonging to a video, the other way round)
+
+**Photo conversion**:
+Re-encoding a photo to lossless JPEG XL. It replaces the original only once the original can be rebuilt from it: a JPEG byte for byte, a PNG pixel for pixel.
+_Avoid_: compression, photo optimization (the library switch, not the act)
+
 ## Enhancement
 
 **Upscale plan**:

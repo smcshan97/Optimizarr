@@ -116,6 +116,13 @@ def _m13_queue_tq_size_ratio(cursor):
     _add_column(cursor, "queue", "tq_size_ratio", "REAL")
 
 
+def _m14_photos(cursor):
+    # "Optimize photos" per library (ADR-0003), and which queue rows are
+    # photos — they take the photo job and skip the video queue checks.
+    _add_column(cursor, "scan_roots", "optimize_photos", "BOOLEAN DEFAULT 0")
+    _add_column(cursor, "queue", "media_kind", "TEXT DEFAULT 'video'")
+
+
 MIGRATIONS = [
     (1, "users.token_version", _m1_token_version),
     (2, "drop unused sessions/api_keys tables", _m2_drop_unused_auth_tables),
@@ -130,6 +137,7 @@ MIGRATIONS = [
     (11, "profiles.denoise (split out of filters)", _m11_profile_denoise),
     (12, "scan_roots.organize_companions", _m12_scan_root_organize_companions),
     (13, "queue.tq_size_ratio", _m13_queue_tq_size_ratio),
+    (14, "scan_roots.optimize_photos + queue.media_kind", _m14_photos),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

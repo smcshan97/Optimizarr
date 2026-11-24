@@ -35,8 +35,8 @@ class QueueMixin:
                 INSERT INTO queue
                 (file_path, root_id, profile_id, status, priority, current_specs,
                  target_specs, file_size_bytes, estimated_savings_bytes, upscale_plan,
-                 stereo_plan, duration_seconds)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 stereo_plan, duration_seconds, media_kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 kwargs.get('file_path'),
                 kwargs.get('root_id'),
@@ -50,10 +50,11 @@ class QueueMixin:
                 kwargs.get('upscale_plan'),
                 kwargs.get('stereo_plan'),
                 kwargs.get('duration_seconds', 0),
+                kwargs.get('media_kind') or 'video',
             ))
             return cursor.lastrowid
 
-    def get_next_pending_item(self, exclude_ids=None) -> Optional[Dict]:
+    def get_next_pending_item(self, exclude_ids=None, include_photos: bool = True) -> Optional[Dict]:
         """The next pending item eligible to encode (rank 1 first).
 
         Skips items still in retry backoff (retry_after in the future) and
@@ -61,6 +62,7 @@ class QueueMixin:
         backlog just to pick the head. ``exclude_ids`` omits items already
         in flight (so a parallel controller doesn't dispatch the same row
         twice before its job has flipped it to 'processing').
+        ``include_photos`` False leaves photo rows waiting (no JPEG XL tools).
         """
         exclude_ids = [int(i) for i in (exclude_ids or [])]
         with self.get_read_connection() as conn:
@@ -68,6 +70,8 @@ class QueueMixin:
             sql = ("SELECT * FROM queue WHERE status = 'pending' "
                    "AND (retry_after IS NULL OR retry_after <= CURRENT_TIMESTAMP)")
             params = []
+            if not include_photos:
+                sql += " AND COALESCE(media_kind, 'video') != 'photo'"
             if exclude_ids:
                 placeholders = ",".join("?" * len(exclude_ids))
                 sql += f" AND id NOT IN ({placeholders})"
@@ -82,12 +86,15 @@ class QueueMixin:
             item['target_specs'] = _safe_json(item.get('target_specs'))
             return item
 
-    def count_pending(self) -> int:
+    def count_pending(self, include_photos: bool = True) -> int:
         """Total pending items (any backoff state). Lets the encoder tell
         'queue empty' apart from 'everything is waiting on backoff'."""
         with self.get_read_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM queue WHERE status = 'pending'")
+            sql = "SELECT COUNT(*) FROM queue WHERE status = 'pending'"
+            if not include_photos:
+                sql += " AND COALESCE(media_kind, 'video') != 'photo'"
+            cursor.execute(sql)
             return cursor.fetchone()[0]
 
     def get_pending_without_duration(self, limit: int = 8) -> List[Dict]:
@@ -102,6 +109,7 @@ class QueueMixin:
             cursor.execute(
                 "SELECT id, file_path FROM queue "
                 "WHERE status = 'pending' AND duration_seconds = 0 "
+                "AND COALESCE(media_kind, 'video') != 'photo' "
                 "ORDER BY priority ASC LIMIT ?", (limit,))
             return [dict(row) for row in cursor.fetchall()]
 
@@ -134,12 +142,14 @@ class QueueMixin:
         sort_dir: str = 'asc',
         page: int = 1,
         page_size: int = 50,
+        kind: Optional[str] = None,
     ) -> Dict:
         """Get queue items with server-side filtering, sorting, and pagination.
 
         Returns dict with keys: items, total, page, page_size, total_pages, counts.
         ``counts`` gives per-status totals across the ENTIRE queue (unfiltered)
         so the summary bar can display accurate totals regardless of page/filter.
+        ``kind``: 'photo' or 'video' shows only that kind of row.
         """
         # Whitelist sortable columns to prevent SQL injection.
         # codec/resolution live inside the current_specs JSON blob; resolution
@@ -183,6 +193,9 @@ class QueueMixin:
             if search:
                 conditions.append("file_path LIKE ?")
                 params.append(f"%{search}%")
+            if kind in ("photo", "video"):
+                conditions.append("COALESCE(media_kind, 'video') = ?")
+                params.append(kind)
 
             where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
 

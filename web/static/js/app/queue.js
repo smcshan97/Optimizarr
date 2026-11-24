@@ -14,6 +14,7 @@ let queueTotal = 0;
 let queueCounts = {};        // per-status totals across ENTIRE queue
 let queueSearchTerm = '';
 let queueStatusFilter = '';
+let queueKindFilter = '';       // '' | 'photo' | 'video'
 let queuePendingEta = 0;        // estimated seconds to encode ALL pending items
 let queuePendingEtaUnknown = 0; // pending items with unknown duration (no ETA)
 
@@ -26,6 +27,7 @@ const _QUEUE_CHECK_LABELS = {
     plans_synced: 'upscale plans synced', targets_synced: 'targets synced',
     unquarantined: 'un-quarantined', requeued_nonconforming: 'finished files re-queued (off-profile)',
     searches_reset: 'quality searches redone (rule changed)',
+    photos_queued: 'new photos queued', photos_unqueued: 'photos dropped (Optimize photos off)',
 };
 
 async function loadQueueCheckStatus() {
@@ -65,6 +67,7 @@ async function loadQueue() {
         dir: queueSortDir,
     });
     if (queueStatusFilter) params.set('status', queueStatusFilter);
+    if (queueKindFilter) params.set('kind', queueKindFilter);
     if (queueSearchTerm) params.set('search', queueSearchTerm);
 
     const data = await apiRequest('/queue?' + params.toString());
@@ -93,6 +96,7 @@ function debounce(fn, delay) {
 function filterQueue() {
     queueSearchTerm = (document.getElementById('queueSearch')?.value || '').trim();
     queueStatusFilter = document.getElementById('queueStatusFilter')?.value || '';
+    queueKindFilter = document.getElementById('queueKindFilter')?.value || '';
     queuePage = 1; // Reset to first page on filter change
     loadQueue();
 }
@@ -845,6 +849,12 @@ async function loadSettings() {
         if (mb) mb.value = parseFloat(encSettings.min_source_bpp ?? '0.03');
         const qc = document.getElementById('queueCheckInterval');
         if (qc) qc.value = parseInt(encSettings.queue_check_interval_minutes ?? '15');
+        const pt = document.getElementById('photoToolsPath');
+        if (pt) pt.value = encSettings.photo_tools_path ?? '';
+        const ps = document.getElementById('photoToolsStatus');
+        if (ps) ps.textContent = encSettings.photo_tools_found
+            ? `✓ Found in ${encSettings.photo_tools_found}`
+            : '⚠ Not found — photos will wait in the queue until libjxl is installed';
     }
 }
 
@@ -875,6 +885,7 @@ async function saveResourceSettings() {
             min_savings_percent: document.getElementById('minSavingsPercent')?.value ?? '5',
             min_source_bpp: document.getElementById('minSourceBpp')?.value ?? '0.03',
             queue_check_interval_minutes: document.getElementById('queueCheckInterval')?.value ?? '15',
+            photo_tools_path: document.getElementById('photoToolsPath')?.value ?? '',
         })
     });
 

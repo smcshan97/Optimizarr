@@ -47,6 +47,12 @@ async function loadScanRoots() {
                                 🗂️ Organizing
                             </span>
                         </div>` : ''}
+                        ${r.optimize_photos ? `
+                        <div>
+                            <span class="px-2 py-1 rounded text-xs bg-teal-900 text-teal-300" title="JPEG and PNG photos are converted to lossless JPEG XL">
+                                🖼️ Photos
+                            </span>
+                        </div>` : ''}
                         ${r.watch_enabled ? `
                         <div>
                             <span class="px-2 py-1 rounded text-xs bg-green-900 text-green-300" title="Auto-queues new files added to this folder">
@@ -88,6 +94,7 @@ async function showCreateScanRootForm() {
     document.getElementById('scanRootEnabled').checked = true;
     document.getElementById('scanRootShowInStats').checked = true;
     _fillOrganizeField({});
+    document.getElementById('scanRootOptimizePhotos').checked = false;
     document.getElementById('scanRootLibraryType').value = 'custom';
     document.getElementById('libraryTypeRecommendation').classList.add('hidden');
 
@@ -149,6 +156,7 @@ async function editScanRoot(id) {
     document.getElementById('scanRootEnabled').checked = root.enabled;
     document.getElementById('scanRootShowInStats').checked = root.show_in_stats !== false;
     _fillOrganizeField(root);
+    document.getElementById('scanRootOptimizePhotos').checked = !!root.optimize_photos;
     _fillUpscaleFields(root);
     _fillScanRootStereoFields(root);
     
@@ -184,6 +192,7 @@ document.getElementById('scanRootForm').addEventListener('submit', async (e) => 
         enabled:       document.getElementById('scanRootEnabled').checked,
         show_in_stats: document.getElementById('scanRootShowInStats').checked,
         organize_companions: document.getElementById('scanRootOrganize').checked,
+        optimize_photos: document.getElementById('scanRootOptimizePhotos').checked,
         // AI upscale settings
         upscale_enabled:        document.getElementById('scanRootUpscaleEnabled')?.checked ?? false,
         upscale_trigger_below:  parseInt(document.getElementById('scanRootUpscaleTrigger')?.value || '720'),

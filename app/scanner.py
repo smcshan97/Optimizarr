@@ -183,10 +183,12 @@ class MediaScanner:
         if not root.is_dir():
             optimizarr_logger.app_logger.error(f"✗ Path is not a directory: {root_path}")
             return []
+        from app.photos import is_live_photo_clip
         try:
             pattern = root.rglob('*') if recursive else root.glob('*')
             for file_path in pattern:
-                if file_path.is_file() and file_path.suffix.lower() in self.VIDEO_EXTENSIONS:
+                if (file_path.is_file() and file_path.suffix.lower() in self.VIDEO_EXTENSIONS
+                        and not is_live_photo_clip(str(file_path))):
                     video_files.append(str(file_path.absolute()))
         except PermissionError as e:
             optimizarr_logger.app_logger.error(f"✗ Permission denied scanning {root_path}: {e}")
@@ -546,6 +548,12 @@ class MediaScanner:
             added_count += 1
             marker = "☣" if broken else "+"
             optimizarr_logger.app_logger.info(f"  {marker} Added: {Path(file_path).name} [{current_specs.get('codec','?')} {current_specs.get('resolution','?')}]{upscale_tag}{stereo_tag}{' (quarantined)' if broken else ''}")
+        # Photos (libraries with "Optimize photos" on, ADR-0003)
+        from app.photos import queue_photos
+        photos_added = queue_photos(scan_root)
+        if photos_added:
+            optimizarr_logger.app_logger.info(f"Found {photos_added} new photos to convert")
+        added_count += photos_added
         optimizarr_logger.app_logger.info(f"✓ Added {added_count} files to queue")
         from app.devlog import devlog
         devlog('scan', root=root_id, queued=added_count)
@@ -1023,7 +1031,8 @@ def cleanup_orphaned_outputs(exclude_paths=None, min_age_seconds: float = 60.0) 
             for f in pattern:
                 try:
                     if not (f.is_file()
-                            and f.suffix.lower() in MediaScanner.VIDEO_EXTENSIONS
+                            and (f.suffix.lower() in MediaScanner.VIDEO_EXTENSIONS
+                                 or f.suffix.lower() == '.jxl')     # photo temps
                             and f.stem.endswith('_optimized')
                             and str(f) not in exclude):
                         continue

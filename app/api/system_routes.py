@@ -152,7 +152,15 @@ def get_encoding_settings(current_user: dict = Depends(get_current_user)):
         'min_savings_percent': db.get_setting('min_savings_percent', '5'),
         'min_source_bpp': db.get_setting('min_source_bpp', '0.03'),
         'queue_check_interval_minutes': db.get_setting('queue_check_interval_minutes', '15'),
+        'photo_tools_path': db.get_setting('photo_tools_path', ''),
+        # Where cjxl/djxl were actually found (None = photos wait in the queue)
+        'photo_tools_found': _photo_tools_found(),
     }
+
+
+def _photo_tools_found():
+    from app.photos import find_jxl_tools
+    return find_jxl_tools()
 
 
 @router.post("/settings/encoding")
@@ -185,6 +193,8 @@ def update_encoding_settings(
         except (ValueError, TypeError):
             mins = 15
         db.set_setting('queue_check_interval_minutes', str(mins))
+    if 'photo_tools_path' in settings:
+        db.set_setting('photo_tools_path', str(settings['photo_tools_path'] or '').strip().strip('"'))
     return MessageResponse(message="Encoding settings updated")
 
 
@@ -378,6 +388,10 @@ def health_check():
         "version": _get_tool_version([hb_path, "--version"], f"handbrake:{hb_path}") if hb_path else None,
     }
     
+    # JPEG XL tools for photo libraries (ADR-0003)
+    jxl = _photo_tools_found()
+    health["jpeg_xl"] = {"installed": jxl is not None, "path": jxl or "not found"}
+
     # Database check
     try:
         with db.get_read_connection() as conn:
@@ -641,7 +655,7 @@ _SCANROOT_EXPORT_FIELDS = [
     "upscale_model", "upscale_factor", "upscale_key",
     "stereo_enabled", "stereo_mode", "stereo_format",
     "stereo_divergence", "stereo_convergence", "stereo_depth_model",
-    "organize_companions",
+    "organize_companions", "optimize_photos",
 ]
 
 

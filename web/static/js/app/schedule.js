@@ -195,6 +195,10 @@ async function seedDefaultProfiles() {
  * Disabled for processing/completed items.
  */
 function buildProfileSelect(item) {
+    // Photos don't use a video profile: they always become lossless JPEG XL.
+    if (item.media_kind === 'photo') {
+        return `<span class="text-xs text-teal-300" title="Photos are converted to lossless JPEG XL whatever the library's video profile is" style="white-space:nowrap">🖼️ Lossless JPEG XL</span>`;
+    }
     const profiles = Object.values(_profilesMap);
 
     if (profiles.length === 0) {

@@ -1822,12 +1822,12 @@ class TestEncoderSingleLoop:
 
         gate = threading.Event()
         entered = []
-        def fake_next():
+        def fake_next(**_):
             entered.append(1)
             gate.wait(timeout=3)   # hold the loop body open
             return None
         monkeypatch.setattr(enc.db, 'get_next_pending_item', fake_next)
-        monkeypatch.setattr(enc.db, 'count_pending', lambda: 0)
+        monkeypatch.setattr(enc.db, 'count_pending', lambda **_: 0)
 
         threads = [threading.Thread(target=pool.process_queue) for _ in range(6)]
         for t in threads:
@@ -1846,8 +1846,8 @@ class TestEncoderSingleLoop:
         """is_running is always cleared on loop exit (no wedged 'running')."""
         import app.encoder as enc
         pool = enc.EncoderPool()
-        monkeypatch.setattr(enc.db, 'get_next_pending_item', lambda: None)
-        monkeypatch.setattr(enc.db, 'count_pending', lambda: 0)
+        monkeypatch.setattr(enc.db, 'get_next_pending_item', lambda **_: None)
+        monkeypatch.setattr(enc.db, 'count_pending', lambda **_: 0)
         monkeypatch.setattr('app.notifications.notify_queue_empty', lambda: None)
         monkeypatch.setattr('app.scanner.cleanup_orphaned_outputs', lambda *a, **k: 0)
         pool.process_queue()              # empty queue → runs once, breaks
@@ -1974,7 +1974,7 @@ class TestConcurrency:
         # Two pending items; effective concurrency pinned to 2
         items = {1: {'id': 1, 'profile_id': 1}, 2: {'id': 2, 'profile_id': 1}}
         remaining = dict(items)
-        def fake_next(exclude_ids=None):
+        def fake_next(exclude_ids=None, **_):
             ex = set(exclude_ids or [])
             for i in sorted(remaining):
                 if i not in ex:
@@ -1982,7 +1982,7 @@ class TestConcurrency:
             return None
         monkeypatch.setattr(enc.db, 'get_next_pending_item', fake_next)
         monkeypatch.setattr(enc.db, 'get_profile', lambda pid: {'name': 'P', 'codec': 'av1', 'container': 'mkv'})
-        monkeypatch.setattr(enc.db, 'count_pending', lambda: len(remaining))
+        monkeypatch.setattr(enc.db, 'count_pending', lambda **_: len(remaining))
         monkeypatch.setattr(pool, '_load_resource_settings', lambda: {})
         monkeypatch.setattr(pool, '_effective_concurrency', lambda mc: 2)
 
@@ -4748,3 +4748,322 @@ class TestAdoptFinishedOutput:
             fresh_db, monkeypatch, tmp_path,
             {'codec': 'h265', 'height': 1080, 'resolution': '1920x1080', 'duration': 600})
         assert len(ran) == 1                                  # wrong codec: encode
+
+
+# ---------------------------------------------------------------------------
+# Photos — JPEG/PNG converted to lossless JPEG XL (ADR-0003)
+# ---------------------------------------------------------------------------
+
+def _png_bytes(animated: bool = False) -> bytes:
+    """A minimal PNG chunk layout; animated ones carry acTL before IDAT."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+    body = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    if animated:
+        body += chunk(b"acTL", struct.pack(">II", 2, 0))
+    body += chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + body
+
+
+class TestPhotoRules:
+    """What counts as a photo, artwork or a Live Photo clip (GLOSSARY)."""
+
+    def _touch(self, root, *names, data=b"x"):
+        for n in names:
+            p = root / n
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+
+    def test_photos_are_jpeg_and_png_but_not_artwork_or_other_formats(self, tmp_path):
+        from app.photos import find_photos
+        self._touch(tmp_path, "IMG_1.JPG", "IMG_2.jpeg", "sub/IMG_4.jpg",
+                    "IMG_3.HEIC", "anim.gif", "edit.psd", "done.jxl",
+                    "Movie.mkv", "Movie.jpg", "Movie-poster.jpg",
+                    "poster.jpg", "fanart.png", "folder.jpg",
+                    "Show/Season01/season01-poster.jpg")
+        (tmp_path / "shot.png").write_bytes(_png_bytes())
+        (tmp_path / "moving.png").write_bytes(_png_bytes(animated=True))
+        found = {Path(p).relative_to(tmp_path).as_posix() for p in find_photos(str(tmp_path))}
+        assert found == {"IMG_1.JPG", "IMG_2.jpeg", "sub/IMG_4.jpg", "shot.png"}
+
+    def test_non_recursive_library_only_sees_its_top_folder(self, tmp_path):
+        from app.photos import find_photos
+        self._touch(tmp_path, "top.jpg", "sub/deep.jpg")
+        assert [Path(p).name for p in find_photos(str(tmp_path), recursive=False)] == ["top.jpg"]
+
+    def test_live_photo_clips_are_not_library_videos(self, tmp_path, scanner):
+        self._touch(tmp_path, "IMG_1.MOV", "IMG_1.HEIC", "IMG_2.mov", "IMG_2.jxl",
+                    "IMG_3.MOV", "Holiday.mp4")
+        found = {Path(p).name for p in scanner.discover_video_files(str(tmp_path))}
+        assert found == {"IMG_3.MOV", "Holiday.mp4"}
+
+    def test_a_live_photos_still_is_a_photo_but_a_movies_same_name_jpg_is_artwork(self, tmp_path):
+        from app.photos import find_photos
+        self._touch(tmp_path, "IMG_5.JPG", "IMG_5.MOV", "Film.mkv", "Film.jpg", "Clip.mp4", "Clip.jpg")
+        assert {Path(p).name for p in find_photos(str(tmp_path))} == {"IMG_5.JPG"}
+
+    def test_organizer_leaves_live_photo_pairs_alone(self, tmp_path):
+        from app.organizer import organize_tree
+        self._touch(tmp_path, "IMG_1.MOV", "IMG_1.JPG")
+        assert organize_tree(str(tmp_path)) == []
+        assert (tmp_path / "IMG_1.MOV").exists() and (tmp_path / "IMG_1.JPG").exists()
+
+
+class _FakeJxlTools:
+    """Stands in for cjxl/djxl/ffmpeg: a .jxl holds b"JXL:" + the source."""
+
+    def __init__(self, refuse=None, readable=True, corrupt_restore=False):
+        self.refuse, self.is_readable, self.corrupt = refuse, readable, corrupt_restore
+
+    def encode(self, src, dst):
+        if self.refuse:
+            return self.refuse
+        Path(dst).write_bytes(b"JXL:" + Path(src).read_bytes()[: max(1, Path(src).stat().st_size // 2)])
+        self._full = Path(src).read_bytes()
+        return None
+
+    def decode(self, src, dst):
+        Path(dst).write_bytes(self._full + (b"!" if self.corrupt else b""))
+        return None
+
+    def pixels(self, path):
+        import hashlib
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+    def readable(self, path):
+        return self.is_readable
+
+
+class TestPhotoConversion:
+    """convert_photo replaces a photo only once the original rebuilds from it."""
+
+    def _photo(self, tmp_path, name="IMG_1.jpg", data=b"\xff\xd8 jpeg " * 50):
+        p = tmp_path / name
+        p.write_bytes(data)
+        os.utime(p, (1_600_000_000, 1_600_000_000))
+        return p
+
+    def test_verified_conversion_replaces_the_original_and_keeps_its_date(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        out = convert_photo(str(src), tools=_FakeJxlTools())
+        jxl = tmp_path / "IMG_1.jxl"
+        assert out.status == "converted", out.message
+        assert out.new_path == str(jxl) and not src.exists() and jxl.exists()
+        assert int(jxl.stat().st_mtime) == 1_600_000_000
+        assert out.new_size == jxl.stat().st_size < out.original_size
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["IMG_1.jxl"]
+
+    def test_png_is_checked_pixel_for_pixel(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path, "shot.png", _png_bytes())
+        assert convert_photo(str(src), tools=_FakeJxlTools()).status == "converted"
+        assert (tmp_path / "shot.jxl").exists() and not src.exists()
+
+    def test_restore_mismatch_keeps_the_original_untouched(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        before = src.read_bytes()
+        out = convert_photo(str(src), tools=_FakeJxlTools(corrupt_restore=True))
+        assert out.status == "kept_original" and "match" in out.message
+        assert src.read_bytes() == before
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["IMG_1.jpg"]
+
+    def test_photo_jxl_cannot_hold_losslessly_is_kept_with_the_reason(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        out = convert_photo(str(src), tools=_FakeJxlTools(refuse="CMYK JPEG not supported"))
+        assert out.status == "kept_original" and "CMYK" in out.message
+        assert src.exists() and not (tmp_path / "IMG_1.jxl").exists()
+
+    def test_unreadable_photo_is_quarantined(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        out = convert_photo(str(src), tools=_FakeJxlTools(refuse="Getting pixel data failed",
+                                                          readable=False))
+        assert out.status == "quarantined" and src.exists()
+
+    def test_existing_jxl_of_the_same_name_is_never_overwritten(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        (tmp_path / "IMG_1.jxl").write_bytes(b"someone else's")
+        out = convert_photo(str(src), tools=_FakeJxlTools())
+        assert out.status == "kept_original" and src.exists()
+        assert (tmp_path / "IMG_1.jxl").read_bytes() == b"someone else's"
+
+    def test_real_tools_rebuild_the_exact_jpeg(self, tmp_path):
+        """End to end with the real cjxl/djxl/ffmpeg, when installed."""
+        import shutil
+        import subprocess
+        from app.photos import JxlTools, convert_photo, find_jxl_tools
+        tools_dir = find_jxl_tools()
+        if not tools_dir or not shutil.which("ffmpeg"):
+            pytest.skip("libjxl or ffmpeg not installed")
+        for name in ("IMG_9.jpg", "shot.png"):
+            src = tmp_path / name
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=320x240", "-frames:v", "1", str(src)], check=True)
+            original = src.read_bytes()
+            out = convert_photo(str(src), tools=JxlTools(tools_dir))
+            assert out.status == "converted", out.message
+            assert not src.exists()
+            if name.endswith(".jpg"):
+                restored = tmp_path / "back.jpg"
+                subprocess.run([str(Path(tools_dir) / "djxl"), out.new_path, str(restored)],
+                               check=True, capture_output=True)
+                assert restored.read_bytes() == original
+        broken = tmp_path / "broken.jpg"
+        broken.write_bytes(b"not a jpeg")
+        out = convert_photo(str(broken), tools=JxlTools(tools_dir))
+        assert out.status == "quarantined", out.message
+
+
+class TestPhotoQueue:
+    """Photos of a library with "Optimize photos" on reach the queue and the worker."""
+
+    def _library(self, fresh_db, monkeypatch, tmp_path, optimize_photos=True):
+        import app.photos as ph
+        import app.scanner as sc_mod
+        import app.queue_maintenance as qm
+        for mod in (ph, sc_mod, qm):
+            monkeypatch.setattr(mod, 'db', fresh_db, raising=False)
+        pid = fresh_db.create_profile(name="P", codec="av1", encoder="svt_av1_10bit",
+                                      quality=30, audio_codec="passthrough")
+        rid = fresh_db.create_scan_root(str(tmp_path), pid, optimize_photos=optimize_photos)
+        return rid
+
+    def test_scan_queues_photos_only_when_the_library_opts_in(
+            self, fresh_db, monkeypatch, tmp_path, scanner):
+        (tmp_path / "IMG_1.jpg").write_bytes(b"j" * 1000)
+        (tmp_path / "shot.png").write_bytes(_png_bytes())
+        rid = self._library(fresh_db, monkeypatch, tmp_path)
+        scanner.scan_root(rid)
+        rows = {Path(i['file_path']).name: i for i in fresh_db.get_queue_items()}
+        assert set(rows) == {"IMG_1.jpg", "shot.png"}
+        assert all(r['media_kind'] == 'photo' and r['status'] == 'pending' for r in rows.values())
+        assert rows["IMG_1.jpg"]['file_size_bytes'] == 1000
+        assert rows["IMG_1.jpg"]['target_specs']['codec'] == 'jpegxl'
+        assert 0 < rows["IMG_1.jpg"]['estimated_savings_bytes'] < 1000
+
+        other = tmp_path / "off"
+        other.mkdir()
+        (other / "IMG_2.jpg").write_bytes(b"j")
+        off = fresh_db.create_scan_root(str(other), 1)
+        scanner.scan_root(off)
+        assert "IMG_2.jpg" not in {Path(i['file_path']).name for i in fresh_db.get_queue_items()}
+
+    def test_queue_check_picks_up_new_photos_and_leaves_photo_rows_alone(
+            self, fresh_db, monkeypatch, tmp_path, scanner):
+        from app.queue_maintenance import revalidate_queue
+        rid = self._library(fresh_db, monkeypatch, tmp_path)
+        (tmp_path / "IMG_1.jpg").write_bytes(b"j" * 100)
+        revalidate_queue(scanner)
+        assert [Path(i['file_path']).name for i in fresh_db.get_queue_items()] == ["IMG_1.jpg"]
+        (tmp_path / "IMG_1.jpg").write_bytes(b"j" * 50)    # changed size: no video re-probe
+        (tmp_path / "IMG_2.jxl").write_bytes(b"x")
+        done = fresh_db.add_to_queue(file_path=str(tmp_path / "IMG_2.jxl"), root_id=rid,
+                                     profile_id=1, status='completed', media_kind='photo')
+        monkeypatch.setattr(scanner, 'analyze_file', lambda p: pytest.fail("photos aren't probed as video"))
+        revalidate_queue(scanner)
+        items = {Path(i['file_path']).name: i for i in fresh_db.get_queue_items()}
+        assert items["IMG_1.jpg"]['status'] == 'pending'
+        assert items["IMG_2.jxl"]['status'] == 'completed'
+        assert fresh_db.get_queue_item(done)['status'] == 'completed'
+
+    def test_photo_job_converts_and_records_history(self, fresh_db, monkeypatch, tmp_path):
+        import app.photos as ph
+        rid = self._library(fresh_db, monkeypatch, tmp_path)
+        src = tmp_path / "IMG_1.jpg"
+        src.write_bytes(b"\xff\xd8" * 500)
+        qid = fresh_db.add_to_queue(file_path=str(src), root_id=rid, profile_id=1,
+                                    media_kind='photo', file_size_bytes=1000)
+        job = ph.PhotoJob(qid, fresh_db.get_profile(1), tools=_FakeJxlTools())
+        job.start()
+        item = fresh_db.get_queue_item(qid)
+        assert item['status'] == 'completed', item['error_message']
+        assert item['file_path'] == str(tmp_path / "IMG_1.jxl") and item['progress'] == 100.0
+        with fresh_db.get_read_connection() as conn:
+            row = conn.execute("SELECT codec, original_size_bytes, new_size_bytes "
+                               "FROM history").fetchone()
+        assert row[0] == 'jpegxl' and row[1] == 1000 and 0 < row[2] < 1000
+
+    def test_photo_job_outcomes_other_than_converted(self, fresh_db, monkeypatch, tmp_path):
+        import app.photos as ph
+        rid = self._library(fresh_db, monkeypatch, tmp_path)
+        cases = {"a.jpg": (_FakeJxlTools(refuse="CMYK"), 'kept_original'),
+                 "b.jpg": (_FakeJxlTools(refuse="bad", readable=False), 'quarantined')}
+        for name, (tools, status) in cases.items():
+            (tmp_path / name).write_bytes(b"\xff\xd8")
+            qid = fresh_db.add_to_queue(file_path=str(tmp_path / name), root_id=rid,
+                                        profile_id=1, media_kind='photo')
+            ph.PhotoJob(qid, fresh_db.get_profile(1), tools=tools).start()
+            item = fresh_db.get_queue_item(qid)
+            assert item['status'] == status and item['error_message']
+
+    def test_worker_hands_photo_rows_to_the_photo_job(self, monkeypatch):
+        import app.encoder_pool as pool
+        from app.photos import PhotoJob
+        assert pool._job_cls_for({'media_kind': 'photo'}) is PhotoJob
+        assert pool._job_cls_for({'media_kind': None}).__name__ == 'EncodingJob'
+
+    def test_photos_wait_while_the_jpeg_xl_tools_are_missing(self, fresh_db):
+        fresh_db.add_to_queue(file_path="a.jpg", profile_id=1, media_kind='photo')
+        assert fresh_db.get_next_pending_item(include_photos=False) is None
+        assert fresh_db.count_pending(include_photos=False) == 0
+        assert fresh_db.get_next_pending_item()['file_path'] == "a.jpg"
+
+    def test_jpeg_xl_tools_folder_setting_is_used_first(self, fresh_db, monkeypatch, tmp_path):
+        import app.photos as ph
+        monkeypatch.setattr(ph, 'db', fresh_db)
+        for t in ("cjxl", "djxl"):
+            (tmp_path / ph._exe(t)).write_bytes(b"")
+        fresh_db.set_setting(ph.TOOLS_SETTING, str(tmp_path))
+        assert ph.find_jxl_tools() == str(tmp_path)
+        fresh_db.set_setting(ph.TOOLS_SETTING, str(tmp_path / "nowhere"))
+        assert ph.find_jxl_tools() != str(tmp_path / "nowhere")
+
+    def test_switching_photos_off_drops_waiting_photo_rows(
+            self, fresh_db, monkeypatch, tmp_path, scanner):
+        from app.queue_maintenance import revalidate_queue
+        rid = TestPhotoQueue()._library(fresh_db, monkeypatch, tmp_path)
+        (tmp_path / "IMG_1.jpg").write_bytes(b"j")
+        (tmp_path / "IMG_2.jxl").write_bytes(b"j")
+        revalidate_queue(scanner)
+        fresh_db.add_to_queue(file_path=str(tmp_path / "IMG_2.jxl"), root_id=rid,
+                              profile_id=1, status='completed', media_kind='photo')
+        fresh_db.update_scan_root(rid, optimize_photos=False)
+        revalidate_queue(scanner)
+        assert [Path(i['file_path']).name for i in fresh_db.get_queue_items()] == ["IMG_2.jxl"]
+
+    def test_queue_can_show_only_photos_or_only_videos(self, fresh_db):
+        fresh_db.add_to_queue(file_path="a.jpg", profile_id=1, media_kind='photo')
+        fresh_db.add_to_queue(file_path="b.mkv", profile_id=1)
+        names = lambda kind: [i['file_path'] for i in
+                              fresh_db.get_queue_items_paginated(kind=kind)['items']]
+        assert names('photo') == ["a.jpg"]
+        assert names('video') == ["b.mkv"]
+        assert sorted(names(None)) == ["a.jpg", "b.mkv"]
+
+    def test_photos_count_toward_the_queue_eta_not_as_unknown(self, fresh_db, monkeypatch):
+        import app.api.queue_routes as qr
+        monkeypatch.setattr(qr, 'db', fresh_db)
+        for n in range(4):
+            fresh_db.add_to_queue(file_path=f"{n}.jpg", profile_id=1, media_kind='photo',
+                                  target_specs={'codec': 'jpegxl'})
+        eta, unknown = qr.compute_pending_eta({})
+        assert unknown == 0 and eta > 0
+        assert fresh_db.get_pending_without_duration() == []
+
+    def test_content_classifier_skips_photos(self, fresh_db, monkeypatch, tmp_path):
+        import app.content_classifier as cc
+        from app import queue_maintenance as qm
+        monkeypatch.setattr(qm, 'db', fresh_db)
+        monkeypatch.setattr(cc, 'enabled', lambda: True)
+        (tmp_path / "a.jpg").write_bytes(b"j")
+        fresh_db.add_to_queue(file_path=str(tmp_path / "a.jpg"), profile_id=1, media_kind='photo')
+        monkeypatch.setattr(cc, 'classify', lambda paths, timeout=1800: pytest.fail(f"classified {paths}"))
+        assert qm.classify_pending() == 0
