@@ -900,9 +900,13 @@ def profile_speed_fingerprint(profile) -> str:
     """Short hash of a profile's speed-relevant settings, stored with each
     encode so speeds learned under old settings stop counting after an edit."""
     import hashlib
+    from app.encoder import effective_preset
     profile = profile or {}
-    canon = json.dumps({k: profile.get(k) for k in _SPEED_PROFILE_FIELDS},
-                       sort_keys=True, default=str)
+    fields = {k: profile.get(k) for k in _SPEED_PROFILE_FIELDS}
+    # Auto runs whatever preset the app defaults to, so changing that default
+    # must retire what was learned under the old one, like a profile edit.
+    fields['preset'] = effective_preset(profile)
+    canon = json.dumps(fields, sort_keys=True, default=str)
     return hashlib.sha1(canon.encode()).hexdigest()[:12]
 
 

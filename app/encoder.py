@@ -111,11 +111,27 @@ def learned_start_quality(database, profile_id, content_type: Optional[str],
     return int(default)
 
 
-# SVT-AV1 preset when a profile leaves it on Auto. HandBrake's own default is
-# 5; measured on this library (SVT-AV1 4.1, i7-9700K) preset 6 was ~1.3x
-# faster for files ~6-13% bigger at the same CRF — with per-file target
-# quality the difference lands in size, not visible quality.
-DEFAULT_SVT_AV1_PRESET = "6"
+# SVT-AV1 preset when a profile leaves it on Auto (HandBrake's own default is
+# 5). Measured Nov 2026 on 6 pending files (SVT-AV1 4.1, i7-9700K) through
+# the VMAF-95 target-quality search, counting search time: preset 7 freed
+# 1.61 GB per encode-hour against 1.42 for preset 6, reaching 95 wherever 6
+# did and within 0.4 VMAF of it on every file; finished files ~9% bigger.
+# Preset 8 freed 1.69 GB/h but missed VMAF 95 on a Blu-ray rip, scored 2.2
+# lower on 4K-to-1080p, and saved nothing on native 4K — off the uniform
+# library's quality bar (ADR 0001), so not the default.
+DEFAULT_SVT_AV1_PRESET = "7"
+
+
+def effective_preset(profile) -> Optional[str]:
+    """The encoder preset a profile actually runs: its own, else our Auto
+    default for SVT-AV1, else None (HandBrake's default)."""
+    profile = profile or {}
+    preset = profile.get('preset')
+    if preset:
+        return str(preset)
+    if str(profile.get('encoder') or '').startswith('svt_av1'):
+        return DEFAULT_SVT_AV1_PRESET
+    return None
 
 
 def bitrate_cap_encopts(hb_encoder: str, kbps: int) -> Optional[str]:

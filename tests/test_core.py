@@ -806,6 +806,20 @@ class TestEncodeSpeedEstimation:
         assert fp(base) != fp(dict(base, preset='4'))
         assert fp(base) != fp(dict(base, quality=24))
 
+    def test_profile_fingerprint_resolves_auto_preset(self, monkeypatch):
+        """A profile on Auto fingerprints as the preset it actually runs, so
+        changing the app's Auto default retires speeds and sizes learned
+        under the old one."""
+        import app.encoder as enc
+        from app.scanner import profile_speed_fingerprint as fp
+        auto = {'encoder': 'svt_av1_10bit', 'preset': None, 'quality': 30}
+        assert fp(auto) == fp(dict(auto, preset=enc.DEFAULT_SVT_AV1_PRESET))
+        before = fp(auto)
+        monkeypatch.setattr(enc, 'DEFAULT_SVT_AV1_PRESET', '3')
+        assert fp(auto) != before
+        x265 = {'encoder': 'x265_10bit', 'preset': None, 'quality': 22}
+        assert fp(x265) == fp(dict(x265, preset=''))   # HandBrake's default
+
     def test_speed_stats_ratio_clamp(self, fresh_db):
         """A plain-group median beyond sanity bounds is clamped (preprocessed
         rows past 100× are dropped instead — see the wall-clock test)."""
@@ -4857,9 +4871,9 @@ class TestLearnedStartQuality:
 
 
 class TestPresetDefault:
-    def test_svt_auto_preset_is_6(self, monkeypatch):
+    def test_svt_auto_preset_is_7(self, monkeypatch):
         cmd = TestProfileConformance._cmd(None, monkeypatch)
-        assert cmd[cmd.index('--encoder-preset') + 1] == '6'
+        assert cmd[cmd.index('--encoder-preset') + 1] == '7'
         cmd = TestProfileConformance._cmd(None, monkeypatch, preset='4')
         assert cmd[cmd.index('--encoder-preset') + 1] == '4'
         x265 = TestProfileConformance._cmd(None, monkeypatch, codec='h265', encoder='x265_10bit')
