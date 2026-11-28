@@ -626,10 +626,23 @@ class MediaScanner:
             # Same generation or unknown pair — start at 1.0 (no codec gain)
             ratio = 1.0
 
+        # ── Learned ratio: what this profile's encodes measured ──────────
+        # Savings hinge on the source's bitrate far more than on its codec
+        # (see SIZE_BANDS_MBPS), so once a bitrate band has enough encodes
+        # its measured whole-file ratio replaces the table and the quality
+        # and resolution guesses below (it already reflects all three). It is
+        # learned from plain encodes only, so upscale/3D jobs keep the table.
+        preprocessed = bool((up_plan and up_plan.get('enabled'))
+                            or (st_plan and st_plan.get('enabled')))
+        learned = None if preprocessed else learned_output_ratio(
+            file_size, float(current_specs.get('duration') or 0), profile, target_codec)
+        if learned is not None:
+            ratio = learned
+
         # ── Quality multiplier: adjust ratio based on CRF vs reference ──
         # Not with a VMAF target: there the quality value is only where the
         # per-file search starts, not what the file is encoded at.
-        if (profile and profile.get('quality') is not None
+        if (learned is None and profile and profile.get('quality') is not None
                 and not float(profile.get('target_vmaf') or 0)):
             REFERENCE_CRF = {'av1': 30, 'h265': 24, 'h264': 23}
             ref_crf = REFERENCE_CRF.get(target_codec)
@@ -647,7 +660,8 @@ class MediaScanner:
         # The profile resolution is a ceiling: a file above it is scaled
         # down, a file below it stays as it is (AI upscaling is the separate
         # multiplier below), so this can only shrink the estimate.
-        if profile and profile.get('resolution') and current_specs.get('resolution'):
+        if (learned is None and profile and profile.get('resolution')
+                and current_specs.get('resolution')):
             try:
                 src_res = current_specs['resolution']
                 tgt_res = profile['resolution']
@@ -689,7 +703,9 @@ class MediaScanner:
         bitrate_bps   = current_specs.get('bit_rate') or current_specs.get('bitrate', 0)
         duration_secs = current_specs.get('duration', 0)
 
-        if bitrate_bps and duration_secs and bitrate_bps > 0 and duration_secs > 0:
+        if learned is not None:
+            base_size = file_size          # learned ratios are of whole files
+        elif bitrate_bps and duration_secs and bitrate_bps > 0 and duration_secs > 0:
             video_size_bytes = int((bitrate_bps / 8) * duration_secs)
             base_size = min(video_size_bytes, file_size) if file_size > 0 else video_size_bytes
         else:
@@ -846,13 +862,51 @@ _SPEED_PROFILE_FIELDS = ('codec', 'encoder', 'preset', 'quality', 'two_pass',
                          'target_vmaf', 'max_bitrate_kbps')
 
 
+# Source-bitrate bands (whole-file Mbps) the savings estimate learns by. On
+# this library, encodes since 2026-10-20 went from -11% (1-2 Mbps sources
+# grow under AV1 at the profile's quality) to +75% saved (20-40 Mbps).
+SIZE_BANDS_MBPS = (1, 2, 3, 4, 6, 8, 12, 20, 40)
+# Encodes a band needs before its measured ratio replaces the flat table.
+LEARNED_RATIO_MIN_SAMPLES = 10
+
+
+def bitrate_band(mbps: float) -> int:
+    """Index of the SIZE_BANDS_MBPS band a whole-file bitrate falls in."""
+    import bisect
+    return bisect.bisect_right(SIZE_BANDS_MBPS, mbps)
+
+
+def learned_output_ratio(file_size, duration, profile, target_codec) -> Optional[float]:
+    """Output / source size measured on this library for files like this
+    one: the profile's own encodes in the source's bitrate band, else every
+    profile's encodes to the same codec in that band. None until a band has
+    LEARNED_RATIO_MIN_SAMPLES encodes (the flat table stands in)."""
+    if not file_size or not duration or duration <= 0:
+        return None
+    try:
+        stats = db.get_output_ratio_stats()
+    except Exception:
+        return None
+    band = bitrate_band(file_size * 8 / duration / 1e6)
+    for group, key in (('by_profile', ((profile or {}).get('id'), band)),
+                       ('by_codec', (target_codec, band))):
+        hit = stats.get(group, {}).get(key)
+        if hit and hit[1] >= LEARNED_RATIO_MIN_SAMPLES:
+            return hit[0]
+    return None
+
+
 def profile_speed_fingerprint(profile) -> str:
     """Short hash of a profile's speed-relevant settings, stored with each
     encode so speeds learned under old settings stop counting after an edit."""
     import hashlib
+    from app.encoder import effective_preset
     profile = profile or {}
-    canon = json.dumps({k: profile.get(k) for k in _SPEED_PROFILE_FIELDS},
-                       sort_keys=True, default=str)
+    fields = {k: profile.get(k) for k in _SPEED_PROFILE_FIELDS}
+    # Auto runs whatever preset the app defaults to, so changing that default
+    # must retire what was learned under the old one, like a profile edit.
+    fields['preset'] = effective_preset(profile)
+    canon = json.dumps(fields, sort_keys=True, default=str)
     return hashlib.sha1(canon.encode()).hexdigest()[:12]
 
 
