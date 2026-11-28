@@ -104,6 +104,10 @@ _Avoid_: genre, category
 The queue order that ranks files by space freed per hour of encoding, weighted by how full each file's drive is. Conversions that free nothing come after every saver, quickest first; a file whose output might not fit its drive waits until encodes free space. Re-applied after every encode.
 _Avoid_: impact sort, priority (the rank number it sets)
 
+**Held for space**:
+A queued file the encoder passes over because its drive has no room for its output: twice the larger of the source and the predicted output, the same room Smart sort requires. It stays pending with a notice and is tried again every 15 minutes, in any queue order. Nothing was encoded, so it is not an outcome and costs no retry.
+_Avoid_: skipped, failed, paused (a running encode stopped for heat), kept original
+
 **Queue check**:
 The automatic background pass that keeps the queue matching the files on disk and the current profiles.
 _Avoid_: rescan, maintenance button

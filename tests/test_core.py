@@ -2374,6 +2374,149 @@ class TestSmartSort:
         assert ranks == sorted(ranks)
 
 
+class TestHeldForSpace:
+    """An encode writes {name}_optimized beside its source before replacing
+    it, so on a nearly full drive it fails partway, hours in. Whatever the
+    queue order, an encode starts only when its drive has room for twice the
+    larger of the source and its predicted output (Smart sort's rule).
+    Otherwise it is held for space: left pending with a notice, not failed,
+    and tried again later."""
+    PROFILE = {'name': 'p', 'codec': 'av1', 'quality': 30,
+               'encoder': 'svt_av1_10bit', 'container': 'mkv'}
+
+    def _setup(self, fresh_db, monkeypatch, free):
+        """free: [bytes] — the drive's free space (the OS boundary), a list
+        so a test can change it."""
+        import shutil
+        from collections import namedtuple
+        import app.encoder as enc
+        monkeypatch.setattr(enc, 'db', fresh_db)
+        usage = namedtuple('usage', 'total used free')
+        asked = []
+
+        def fake_disk_usage(path):
+            asked.append(str(path))
+            return usage(10**7, 10**7 - free[0], free[0])
+        monkeypatch.setattr(shutil, 'disk_usage', fake_disk_usage)
+        # Past the guard, the next pre-flight ends the job (quarantined):
+        # proof the job went on, without running any tool.
+        monkeypatch.setattr(enc, 'preflight_source_check', lambda p: 'probe stub')
+        monkeypatch.setattr(enc.subprocess, 'Popen',
+                            lambda *a, **k: pytest.fail("HandBrake must not run"))
+        return enc, asked
+
+    def _queue(self, fresh_db, tmp_path, name='ep.mkv', size=1000, savings=0):
+        src = tmp_path / name
+        src.write_bytes(b"o" * size)
+        qid = fresh_db.add_to_queue(file_path=str(src), root_id=1, profile_id=1,
+                                    file_size_bytes=size,
+                                    estimated_savings_bytes=savings,
+                                    current_specs={}, target_specs={})
+        return src, qid
+
+    def _start(self, enc, qid):
+        return enc.EncodingJob(qid, dict(self.PROFILE)).start()
+
+    def test_encode_that_cannot_fit_is_held_pending(self, fresh_db, monkeypatch, tmp_path):
+        """1000-byte source, 1500 free: its output could need 2000. The item
+        stays pending (no retry burnt, no error), says why, and the encoder
+        doesn't pick it again straight away."""
+        from app.queue_maintenance import _drive_of
+        enc, asked = self._setup(fresh_db, monkeypatch, [1500])
+        src, qid = self._queue(fresh_db, tmp_path)
+        assert self._start(enc, qid) is False
+        item = fresh_db.get_queue_item(qid)
+        assert item['status'] == 'pending'
+        assert item['retry_count'] == 0 and item['error_message'] is None
+        assert 'free space' in item['notice'] and _drive_of(str(src)) in item['notice']
+        assert item['retry_after'] is not None
+        assert fresh_db.get_next_pending_item() is None
+        assert asked == [_drive_of(str(src))]
+
+    def test_encode_that_fits_goes_ahead(self, fresh_db, monkeypatch, tmp_path):
+        enc, _ = self._setup(fresh_db, monkeypatch, [2000])
+        _, qid = self._queue(fresh_db, tmp_path)
+        self._start(enc, qid)
+        assert fresh_db.get_queue_item(qid)['status'] == 'quarantined'   # got past
+
+    def test_predicted_growth_counts(self, fresh_db, monkeypatch, tmp_path):
+        """A conversion predicted to double (savings -1000) needs room for
+        2× its 2000-byte output, not 2× its source."""
+        free = [3000]
+        enc, _ = self._setup(fresh_db, monkeypatch, free)
+        _, qid = self._queue(fresh_db, tmp_path, savings=-1000)
+        self._start(enc, qid)
+        assert fresh_db.get_queue_item(qid)['status'] == 'pending'
+        free[0] = 4000
+        self._start(enc, qid)
+        assert fresh_db.get_queue_item(qid)['status'] == 'quarantined'
+
+    def test_held_item_runs_once_space_frees(self, fresh_db, monkeypatch, tmp_path):
+        """When the hold has passed and the drive has room, the item is
+        picked again and goes ahead; the space notice doesn't linger."""
+        free = [1500]
+        enc, _ = self._setup(fresh_db, monkeypatch, free)
+        _, qid = self._queue(fresh_db, tmp_path)
+        self._start(enc, qid)
+        fresh_db.update_queue_item(qid, retry_after='2000-01-01 00:00:00')
+        free[0] = 5000
+        assert fresh_db.get_next_pending_item()['id'] == qid
+        self._start(enc, qid)
+        item = fresh_db.get_queue_item(qid)
+        assert item['status'] == 'quarantined' and item['notice'] is None
+
+    def test_leftover_partial_output_counts_as_free(self, fresh_db, monkeypatch, tmp_path):
+        """A partial _optimized from an interrupted run is overwritten by the
+        new encode, so its bytes are room the encode can use."""
+        enc, _ = self._setup(fresh_db, monkeypatch, [1500])
+        _, qid = self._queue(fresh_db, tmp_path)
+        (tmp_path / "ep_optimized.mkv").write_bytes(b"p" * 600)
+        self._start(enc, qid)
+        assert fresh_db.get_queue_item(qid)['status'] == 'quarantined'
+
+    @pytest.mark.parametrize('jobs', [1, 2])
+    def test_pool_moves_past_a_held_item(self, fresh_db, monkeypatch, tmp_path, jobs):
+        """The pool (serial or parallel) goes straight on to the next item,
+        runs no queue upkeep for a held one (nothing on disk changed), and
+        doesn't keep re-picking it while it is held."""
+        import threading
+        import time
+        import app.encoder_pool as ep
+        enc, _ = self._setup(fresh_db, monkeypatch, [1500])
+        monkeypatch.setattr(ep, 'db', fresh_db)
+        monkeypatch.setattr(fresh_db, 'get_profile', lambda pid: dict(self.PROFILE))
+        monkeypatch.setattr(ep, '_photos_runnable', lambda: False)
+        monkeypatch.setattr('app.scanner.cleanup_orphaned_outputs', lambda *a, **k: 0)
+        monkeypatch.setattr('app.upscaler.cleanup_stale_upscale_workdirs', lambda *a, **k: 0)
+        upkeep = []
+        monkeypatch.setattr(ep, '_after_job', lambda job=None: upkeep.append(job.queue_item_id))
+        _, big = self._queue(fresh_db, tmp_path, 'big.mkv', 1000)
+        _, small = self._queue(fresh_db, tmp_path, 'small.mkv', 500)
+        started = []
+        real_start = enc.EncodingJob.start
+
+        def counting_start(job, *a, **k):
+            started.append(job.queue_item_id)
+            return real_start(job, *a, **k)
+        monkeypatch.setattr(enc.EncodingJob, 'start', counting_start)
+
+        pool = ep.EncoderPool()
+        monkeypatch.setattr(pool, '_load_max_concurrent', lambda: jobs)
+        monkeypatch.setattr(pool, '_effective_concurrency', lambda n: n)
+        t = threading.Thread(target=pool.process_queue, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5
+        while (fresh_db.get_queue_item(small)['status'] == 'pending'
+               and time.monotonic() < deadline):
+            time.sleep(0.05)
+        time.sleep(1.5)            # more loop turns: the held item stays put
+        pool.stop()
+        t.join(timeout=5)
+        assert sorted(started) == [big, small]       # each picked once
+        assert upkeep == [small]
+        assert fresh_db.get_queue_item(big)['status'] == 'pending'
+
+
 # ---------------------------------------------------------------------------
 # Scan-root path-exists detection (Patch 44)
 # ---------------------------------------------------------------------------
