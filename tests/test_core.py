@@ -2474,6 +2474,44 @@ class TestHeldForSpace:
         self._start(enc, qid)
         assert fresh_db.get_queue_item(qid)['status'] == 'quarantined'
 
+    def test_running_encode_reserves_its_room(self, fresh_db, monkeypatch, tmp_path):
+        """Parallel encodes on one drive: free space doesn't yet show what a
+        running encode will still write, so it is set aside first — the
+        output's room less what it has written (qBitrr budgets each active
+        download's remaining bytes the same way)."""
+        free = [3500]
+        enc, _ = self._setup(fresh_db, monkeypatch, free)
+        _, a = self._queue(fresh_db, tmp_path, 'a.mkv')
+        running = enc.EncodingJob(a, dict(self.PROFILE))
+        running.start()                      # passes the guard: needs 2000
+        monkeypatch.setattr(enc.encoder_pool, 'active_jobs', [running])
+        _, b = self._queue(fresh_db, tmp_path, 'b.mkv')
+        self._start(enc, b)                  # 3500 - 2000 still to come < 2000
+        assert fresh_db.get_queue_item(b)['status'] == 'pending'
+
+        (tmp_path / "a_optimized.mkv").write_bytes(b"e" * 1500)  # A is 1500 in
+        fresh_db.update_queue_item(b, retry_after=None)
+        self._start(enc, b)                  # 3500 - 500 still to come >= 2000
+        assert fresh_db.get_queue_item(b)['status'] == 'quarantined'
+
+    def test_finished_encode_releases_holds_on_its_drive(
+            self, fresh_db, monkeypatch, tmp_path):
+        """An encode that replaces its source frees room, so files held on
+        that drive are tried at once instead of after the hold runs out
+        (SABnzbd and qBitrr resume as soon as space is back)."""
+        enc, _ = self._setup(fresh_db, monkeypatch, [1500])
+        _, held = self._queue(fresh_db, tmp_path, 'big.mkv')
+        self._start(enc, held)
+        assert fresh_db.get_next_pending_item() is None
+
+        src = tmp_path / "done.mkv"
+        src.write_bytes(b"o" * 1000)
+        (tmp_path / "done_optimized.mkv").write_bytes(b"e" * 500)
+        job, qid = TestDestinationCollision()._job(enc, fresh_db, src)
+        job._finalize_encoding()
+        assert fresh_db.get_queue_item(qid)['status'] == 'completed'
+        assert fresh_db.get_next_pending_item()['id'] == held
+
     @pytest.mark.parametrize('jobs', [1, 2])
     def test_pool_moves_past_a_held_item(self, fresh_db, monkeypatch, tmp_path, jobs):
         """The pool (serial or parallel) goes straight on to the next item,

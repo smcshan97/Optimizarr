@@ -304,6 +304,19 @@ class QueueMixin:
                 query = f"UPDATE queue SET {', '.join(fields)} WHERE id = ?"
                 cursor.execute(query, values)
     
+    def release_space_holds(self, notice_prefix: str) -> int:
+        """End the wait of pending items held for space whose notice starts
+        with ``notice_prefix`` (one drive's holds), so the encoder tries
+        them next. Returns how many were released."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            # substr, not LIKE: a UNC drive name may hold _ or %
+            cursor.execute(
+                "UPDATE queue SET retry_after = NULL WHERE status = 'pending' "
+                "AND retry_after IS NOT NULL AND substr(notice, 1, ?) = ?",
+                (len(notice_prefix), notice_prefix))
+            return cursor.rowcount
+
     def delete_queue_item(self, item_id: int) -> bool:
         """Delete a queue item by ID."""
         with self.get_connection() as conn:
