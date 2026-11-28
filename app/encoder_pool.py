@@ -26,6 +26,9 @@ class EncoderPool:
         self._lifecycle_lock = threading.Lock()
         self._last_temp_check = 0.0
         self._effective_cache = None
+        # A job finished held for space since the last parallel tick: the
+        # controller polls again sooner to fill the slot it left.
+        self._held_since_tick = False
 
     def process_queue(self):
         """Process the encoding queue. Exactly one controller loop runs.
@@ -86,7 +89,8 @@ class EncoderPool:
                         finally:
                             if job in self.active_jobs:
                                 self.active_jobs.remove(job)
-                        _after_job(job)
+                        if not _held(job):
+                            _after_job(job)
                     else:
                         # Profile gone — fail the item so we don't spin on it
                         db.update_queue_item(item['id'], status='failed',
@@ -100,8 +104,10 @@ class EncoderPool:
                         pass
                     break
                 # else: pending items all waiting on retry backoff — keep looping
-            if not _is_photo_job(job):
-                time.sleep(1)   # a photo takes ~1s: no pause between photos
+            # A photo takes ~1s and a held job no time: no pause after either,
+            # so a full drive's held files are passed over in seconds.
+            if not (_is_photo_job(job) or _held(job)):
+                time.sleep(1)
 
     def _run_parallel(self, max_concurrent: int):
         """Run up to N jobs at once, gated by temperature headroom.
@@ -148,7 +154,9 @@ class EncoderPool:
                     pass
                 break
 
-            time.sleep(0.2 if any(_is_photo_job(j) for j in self.active_jobs) else 1)
+            quick = self._held_since_tick or any(_is_photo_job(j) for j in self.active_jobs)
+            self._held_since_tick = False
+            time.sleep(0.2 if quick else 1)
 
         # Wait for any in-flight jobs to finish/stop before releasing the slot
         for job in list(self.active_jobs):
@@ -168,7 +176,10 @@ class EncoderPool:
                     self.active_jobs.remove(job)
                 except ValueError:
                     pass
-            _after_job(job)
+            if _held(job):
+                self._held_since_tick = True
+            else:
+                _after_job(job)
 
     def _load_max_concurrent(self) -> int:
         """Read the configured max concurrent jobs (schedule table), 1..8."""
@@ -287,6 +298,12 @@ _last_upkeep = 0.0
 
 def _is_photo_job(job) -> bool:
     return type(job).__name__ == 'PhotoJob'
+
+
+def _held(job) -> bool:
+    """The job left its item pending for want of drive space (see
+    EncodingJob._held_for_space): nothing on disk changed, so no upkeep."""
+    return bool(getattr(job, 'held_for_space', False))
 
 
 def _after_job(job=None):

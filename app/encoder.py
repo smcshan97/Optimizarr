@@ -47,6 +47,39 @@ CONVERSION_SANITY_RATIO = 3.0
 # or more: final/predicted median 0.99, 90th percentile 1.29, worst 1.57.
 PREDICTION_MISS_RATIO = 1.6
 
+# An encode whose output its drive can't hold is held for space (GLOSSARY):
+# left pending, not failed, and tried again after this many minutes, by when
+# finished encodes (or the user) may have freed room. Nothing ran, so it
+# costs no retry.
+SPACE_HOLD_MINUTES = 15
+SPACE_NOTICE = "Waiting for free space"
+_SPACE_LOCK = threading.Lock()
+
+
+def _space_notice_prefix(drive: str) -> str:
+    """How a hold's notice starts — one drive's holds are released by it."""
+    return f"{SPACE_NOTICE} on {drive} —"
+
+
+def _file_size(path: str) -> int:
+    try:
+        return os.stat(fs_path(path)).st_size
+    except OSError:
+        return 0
+
+
+def _room_claimed(drive: str, exclude=None) -> int:
+    """Bytes that running encodes on ``drive`` have claimed but not yet
+    written: free space only shows what they wrote so far. qBitrr budgets
+    disk space the same way, from each active download's remaining bytes."""
+    claimed = 0
+    for job in list(encoder_pool.active_jobs):
+        claim = getattr(job, '_space_claim', None)
+        if job is exclude or not claim or claim[0] != drive:
+            continue
+        claimed += max(0, claim[1] - _file_size(claim[2]))
+    return claimed
+
 
 # Finished quality searches needed before their median replaces the
 # profile's own quality as the next search's starting point.
@@ -136,6 +169,12 @@ class EncodingJob:
         # Speed metrics for history (see _speed_metrics)
         self._tq_search_seconds = None
         self._concurrent_jobs = None
+        # Set when start() left the item pending because its drive is too
+        # full (see _held_for_space); the pool then moves straight on.
+        self.held_for_space = False
+        # (drive, bytes needed, output path) once the space check passed:
+        # what this encode still has to write is set aside for the others.
+        self._space_claim: Optional[tuple] = None
 
         # Resource limits — temperature-first defaults
         self.resource_limits = resource_limits or {
@@ -602,6 +641,70 @@ class EncodingJob:
     def _notice_text(self) -> Optional[str]:
         return "; ".join(getattr(self, '_notices', None) or []) or None
 
+    def _held_for_space(self, source_path: str) -> bool:
+        """Hold the job when the source's drive can't take its output.
+
+        The encode writes {stem}_optimized beside the source before replacing
+        it, so on a full drive it fails partway, hours in. It needs room for
+        twice the larger of the source and the predicted output — the room
+        Smart sort requires (queue_maintenance._SMART_OUTPUT_HEADROOM): 95%
+        of encodes since Oct 2026 came out under 2.04x the source. Room that
+        other running encodes on the drive have yet to write is set aside
+        first. Without enough, the item stays pending with a notice and is
+        tried again after SPACE_HOLD_MINUTES, or as soon as an encode on the
+        drive finishes, whatever the queue order. Upscale/3D temp space is
+        checked by those pipelines. Returns True when held; a size or drive
+        that can't be read lets the job go on to the source check.
+        """
+        import shutil
+        from app.devlog import devlog
+        from app.queue_maintenance import _SMART_OUTPUT_HEADROOM, _drive_of
+
+        size = _file_size(source_path)
+        if not size:
+            return False                 # missing/unreadable: the pre-flight says so
+        saved = self.queue_item.get('estimated_savings_bytes') or 0
+        needed = max(size, size - saved) * _SMART_OUTPUT_HEADROOM
+        drive = _drive_of(source_path)
+        src = Path(source_path)
+        ext = {'mkv': '.mkv', 'mp4': '.mp4', 'webm': '.webm'}.get(
+            self.profile.get('container', 'mkv'), '.mkv')
+        out = str(src.parent / f"{src.stem}_optimized{ext}")
+        # A leftover _optimized from an interrupted run is overwritten by this
+        # encode, so its bytes are room too; a complete one is adopted and
+        # needs no room at all.
+        leftover = _file_size(out)
+
+        # One check at a time, so two encodes dispatched together can't both
+        # count the same free space.
+        with _SPACE_LOCK:
+            try:
+                free = shutil.disk_usage(drive).free
+            except OSError:
+                return False
+            room = free + leftover - _room_claimed(drive, exclude=self)
+            if room >= needed or (leftover and self._finished_output_on_disk()):
+                self._space_claim = (drive, needed, out)
+                if (self.queue_item.get('notice') or '').startswith(SPACE_NOTICE):
+                    db.update_queue_item(self.queue_item_id, notice=None)
+                return False
+
+        gb = 1_000_000_000
+        msg = (f"{_space_notice_prefix(drive)} the encode may need "
+               f"{needed / gb:.1f} GB and {max(room, 0) / gb:.1f} GB is available. "
+               f"Tried again when an encode on the drive finishes, or every "
+               f"{SPACE_HOLD_MINUTES} minutes.")
+        retry_at = (utc_now() + timedelta(minutes=SPACE_HOLD_MINUTES)).strftime(
+            '%Y-%m-%d %H:%M:%S')
+        db.update_queue_item(self.queue_item_id, status='pending', notice=msg,
+                             retry_after=retry_at)
+        self.held_for_space = True
+        # Debug, not info: a full drive holds hundreds of files per pass.
+        optimizarr_logger.app_logger.debug("Held for space: %s — %s", src.name, msg)
+        devlog('enc_space_hold', id=self.queue_item_id, f=src.name,
+               need=int(needed), room=int(room))
+        return True
+
     def _unmet_targets(self) -> list:
         """What the source falls short of in this profile (see
         scanner.unmet_targets). Webhook/sync rows only carry Sonarr/Radarr's
@@ -872,6 +975,13 @@ class EncodingJob:
         # for both ("unrecognized file type"), so catch them here instead of
         # burning retries on a file that can never encode.
         source_path = self.queue_item['file_path']
+
+        # ── Pre-flight: room on the drive for the output ────────────────────
+        # First, because a full drive holds every queued file on it each time
+        # the hold runs out, and a stat is far cheaper than the probe below.
+        if self._held_for_space(source_path):
+            return False
+
         problem = preflight_source_check(source_path)
         if problem == 'missing':
             optimizarr_logger.app_logger.warning(
@@ -1686,6 +1796,14 @@ class EncodingJob:
                 phase_eta_seconds=0,
                 completed_at=utc_now().strftime('%Y-%m-%d %H:%M:%S')
             )
+
+            # The drive just got room back: files held for space on it are
+            # tried now rather than when their hold runs out.
+            try:
+                from app.queue_maintenance import _drive_of
+                db.release_space_holds(_space_notice_prefix(_drive_of(str(final_path))))
+            except Exception as e:
+                optimizarr_logger.app_logger.warning("Space holds not released: %s", e)
 
             # Tell Sonarr/Radarr the file changed (size, codec, maybe its
             # extension) so they rescan instead of showing stale info.
