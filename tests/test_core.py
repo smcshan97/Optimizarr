@@ -2289,6 +2289,91 @@ class TestFastestFirstFallback:
         assert fresh_db.get_queue_item(long_fast)['priority'] < fresh_db.get_queue_item(short_slow)['priority']
 
 
+class TestSmartSort:
+    """Smart sort: space freed per hour of encoding, weighted by how full the
+    file's drive is; growing conversions after every saver; anything whose
+    output won't fit its drive last."""
+    GB = 1_000_000_000
+
+    def _setup(self, fresh_db, monkeypatch, drives):
+        """drives: {'E:': (total_bytes, free_bytes)} — the OS boundary."""
+        import shutil
+        from collections import namedtuple
+        from app.api import queue_routes
+        from app import queue_maintenance
+        monkeypatch.setattr(queue_routes, 'db', fresh_db)
+        monkeypatch.setattr(queue_maintenance, 'db', fresh_db)
+        usage = namedtuple('usage', 'total used free')
+
+        def fake_disk_usage(path):
+            total, free = drives[str(path)[:2].upper()]
+            return usage(total, total - free, free)
+        monkeypatch.setattr(shutil, 'disk_usage', fake_disk_usage)
+        return queue_routes
+
+    def _add(self, fresh_db, path, size_gb, savings_gb, minutes):
+        return fresh_db.add_to_queue(
+            file_path=path, profile_id=1, duration_seconds=minutes * 60,
+            file_size_bytes=int(size_gb * self.GB),
+            estimated_savings_bytes=int(savings_gb * self.GB),
+            target_specs={'codec': 'av1'})
+
+    def _rank(self, fresh_db, queue_routes, *ids):
+        queue_routes.prioritize_queue({'sort_by': 'smart', 'order': 'desc'}, current_user={})
+        return [fresh_db.get_queue_item(i)['priority'] for i in ids]
+
+    def test_full_drive_outranks_bigger_saving_elsewhere(self, fresh_db, monkeypatch):
+        """E: at 99% frees 1 GB/hour; F: at 50% frees 3 GB/hour. The full
+        drive's pressure (~100 vs 2) puts E: first."""
+        qr = self._setup(fresh_db, monkeypatch, {'E:': (4000 * self.GB, 40 * self.GB),
+                                                 'F:': (2000 * self.GB, 1000 * self.GB)})
+        f = self._add(fresh_db, "F:\\v\\b.mkv", 6, 3, 60)   # queued first
+        e = self._add(fresh_db, "E:\\v\\a.mkv", 2, 1, 60)
+        e_rank, f_rank = self._rank(fresh_db, qr, e, f)
+        assert e_rank < f_rank
+
+    def test_more_space_per_hour_wins_on_same_drive(self, fresh_db, monkeypatch):
+        """Same drive: 2 GB freed in 30 min beats 3 GB freed in 3 hours."""
+        qr = self._setup(fresh_db, monkeypatch, {'F:': (2000 * self.GB, 200 * self.GB)})
+        slow = self._add(fresh_db, "F:\\v\\slow.mkv", 9, 3, 180)   # queued first
+        quick = self._add(fresh_db, "F:\\v\\quick.mkv", 4, 2, 30)
+        quick_rank, slow_rank = self._rank(fresh_db, qr, quick, slow)
+        assert quick_rank < slow_rank
+
+    def test_growing_conversions_follow_savers_fastest_first(self, fresh_db, monkeypatch):
+        """Uniform library: conversions that grow still run, but after every
+        item that frees space, and the quickest of them first — not the one
+        that grows least per hour."""
+        qr = self._setup(fresh_db, monkeypatch, {'F:': (2000 * self.GB, 200 * self.GB)})
+        slow_grow = self._add(fresh_db, "F:\\v\\long.mkv", 1, -0.1, 180)
+        quick_grow = self._add(fresh_db, "F:\\v\\short.mkv", 1, -0.1, 10)
+        slow_saver = self._add(fresh_db, "F:\\v\\saver.mkv", 2, 0.05, 240)
+        ranks = self._rank(fresh_db, qr, slow_saver, quick_grow, slow_grow)
+        assert ranks == sorted(ranks)
+
+    def test_output_that_cannot_fit_its_drive_goes_last(self, fresh_db, monkeypatch):
+        """E: has 3 GB free. A 2 GB file may come out at up to ~2× its size
+        (p95 of encodes since Oct 2026), so it could fill the drive and fail
+        mid-encode: it waits behind everything, even a growing conversion,
+        until encodes free space. A 1 GB file on the same drive still fits."""
+        qr = self._setup(fresh_db, monkeypatch, {'E:': (4000 * self.GB, 3 * self.GB),
+                                                 'F:': (2000 * self.GB, 200 * self.GB)})
+        too_big = self._add(fresh_db, "E:\\v\\big.mkv", 2, 1, 30)
+        grower = self._add(fresh_db, "F:\\v\\grow.mkv", 1, -0.2, 60)
+        fits = self._add(fresh_db, "E:\\v\\small.mkv", 1, 0.3, 30)
+        ranks = self._rank(fresh_db, qr, fits, grower, too_big)
+        assert ranks == sorted(ranks)
+
+    def test_predicted_growth_counts_toward_fitting(self, fresh_db, monkeypatch):
+        """An upscale of a 1 GB file predicted to come out at 5 GB needs room
+        for that, not for 2× its source: with 8 GB free it waits."""
+        qr = self._setup(fresh_db, monkeypatch, {'F:': (2000 * self.GB, 8 * self.GB)})
+        upscale = self._add(fresh_db, "F:\\v\\up.mkv", 1, -4, 10)
+        grower = self._add(fresh_db, "F:\\v\\grow.mkv", 1, -0.5, 60)
+        ranks = self._rank(fresh_db, qr, grower, upscale)
+        assert ranks == sorted(ranks)
+
+
 # ---------------------------------------------------------------------------
 # Scan-root path-exists detection (Patch 44)
 # ---------------------------------------------------------------------------

@@ -189,6 +189,7 @@ async function applyQueuePriority() {
     const sortBy = document.getElementById('queueSortBy').value;
     const sortMap = {
         'default':            { sort_by: 'default',            order: 'desc' },
+        'smart':              { sort_by: 'smart',              order: 'desc' },
         'file_size':          { sort_by: 'file_size',          order: 'desc' },
         'estimated_savings':  { sort_by: 'estimated_savings',  order: 'desc' },
         'filename':           { sort_by: 'filename',           order: 'asc'  },

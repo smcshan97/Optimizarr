@@ -48,7 +48,7 @@ INTERVAL_SETTING = "queue_check_interval_minutes"
 DEFAULT_INTERVAL_MINUTES = 15
 
 SORT_MODES = ("file_size", "estimated_savings", "filename",
-              "fastest_first", "slowest_first")
+              "fastest_first", "slowest_first", "smart")
 
 # Still-image codecs: a "video" with one of these is cover art that an older
 # scan picked up instead of the real stream.
@@ -514,38 +514,105 @@ def sort_pending(items: List[Dict], sort_by: str, order: str) -> List[Dict]:
     elif sort_by == "filename":
         items.sort(key=lambda i: Path(i.get("file_path", "")).name.lower(), reverse=reverse)
     elif sort_by in ("fastest_first", "slowest_first"):
-        from app.scanner import estimate_item_seconds
-        speed_stats = db.get_encode_speed_stats()
-        slowest = (sort_by == "slowest_first")
-
-        # Calibrate seconds-per-byte from items that HAVE a duration, then use
-        # it to estimate a cost for items that don't — so unknowns order by
-        # size instead of all piling at the end. Only plain encodes calibrate
-        # it: an upscale's cost has nothing to do with its source file size,
-        # and letting one in would skew every unknown item's estimate.
-        spb_samples = []
-        for it in items:
-            size = it.get("file_size_bytes") or 0
-            preprocessed = (_plan_enabled(it.get("upscale_plan"))
-                            or _plan_enabled(it.get("stereo_plan")))
-            if size > 0 and not preprocessed:
-                est = estimate_item_seconds(it, speed_stats)
-                if est:
-                    spb_samples.append(est / size)
-        avg_spb = (sum(spb_samples) / len(spb_samples)) if spb_samples else None
-
-        def _cost(item):
-            est = estimate_item_seconds(item, speed_stats)
-            if est is not None:
-                return est
-            size = item.get("file_size_bytes") or 0
-            # Calibrated proxy when we have samples; else raw size keeps a
-            # consistent big-after-small ordering among unknowns.
-            return size * avg_spb if avg_spb is not None else size * 1e-6
-
-        items.sort(key=_cost, reverse=slowest)
+        items.sort(key=_encode_cost_fn(items), reverse=(sort_by == "slowest_first"))
+    elif sort_by == "smart":
+        _smart_sort(items)
     # default: leave current order
     return items
+
+
+def _encode_cost_fn(items: List[Dict]):
+    """Estimated encode seconds per item, for ranking.
+
+    Items without a duration get a cost from their size, calibrated on the
+    seconds-per-byte of items that HAVE one, so unknowns order by size
+    instead of all piling at the end. Only plain encodes calibrate it: an
+    upscale's cost has nothing to do with its source file size.
+    """
+    from app.scanner import estimate_item_seconds
+    speed_stats = db.get_encode_speed_stats()
+    spb_samples = []
+    for it in items:
+        size = it.get("file_size_bytes") or 0
+        preprocessed = (_plan_enabled(it.get("upscale_plan"))
+                        or _plan_enabled(it.get("stereo_plan")))
+        if size > 0 and not preprocessed:
+            est = estimate_item_seconds(it, speed_stats)
+            if est:
+                spb_samples.append(est / size)
+    avg_spb = (sum(spb_samples) / len(spb_samples)) if spb_samples else None
+
+    def _cost(item):
+        est = estimate_item_seconds(item, speed_stats)
+        if est is not None:
+            return est
+        size = item.get("file_size_bytes") or 0
+        # Calibrated proxy when we have samples; else raw size keeps a
+        # consistent big-after-small ordering among unknowns.
+        return size * avg_spb if avg_spb is not None else size * 1e-6
+    return _cost
+
+
+# Smart sort weights each file's freed space by how full its drive is:
+# 1 / free share, so a drive with 1% free counts ~100× one that is empty.
+# Capped so a drive reporting 0 free doesn't divide by zero.
+_SMART_MIN_FREE_SHARE = 0.01
+# An encode writes its output beside the source before replacing it, so the
+# drive must hold the whole output. Since Oct 2026, 95% of encodes came out
+# under 2.04× the source (worst 3.46×; savings estimates are no guide).
+# Files needing more than the drive has free wait until encodes free space.
+_SMART_OUTPUT_HEADROOM = 2.0
+
+
+def _drive_of(path: str) -> str:
+    """The volume a path lives on: 'E:\\', '\\\\server\\share\\', or a mount."""
+    drive = os.path.splitdrive(path)[0]
+    if drive:
+        return drive + os.sep
+    p = os.path.dirname(os.path.abspath(path))
+    while not os.path.ismount(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    return p
+
+
+def _smart_sort(items: List[Dict]):
+    """Most impact first: space freed per hour of encoding, weighted by how
+    full the file's drive is. Re-applied after every encode (auto-sort), so
+    the weights follow the drives as they free up."""
+    import shutil
+    cost = _encode_cost_fn(items)
+    usage: Dict[str, Optional[tuple]] = {}
+
+    def _drive_usage(path: str) -> Optional[tuple]:
+        drive = _drive_of(path)
+        if drive not in usage:
+            try:
+                u = shutil.disk_usage(drive)
+                usage[drive] = (u.total, u.free) if u.total else None
+            except OSError:
+                usage[drive] = None    # offline / unreadable: no weighting
+        return usage[drive]
+
+    def _key(item):
+        saved = item.get("estimated_savings_bytes") or 0
+        seconds = max(cost(item), 1.0)
+        drive = _drive_usage(item.get("file_path") or "")
+        size = item.get("file_size_bytes") or 0
+        # The larger of the source and the predicted output (an upscale's
+        # estimate already says it will grow several-fold).
+        expected = max(size, size - saved)
+        if drive and expected * _SMART_OUTPUT_HEADROOM > drive[1]:
+            # Could fill the drive and fail mid-encode: last, smallest first
+            # (the next to fit as space frees up).
+            return (2, expected)
+        if saved <= 0:
+            # Conversions that free nothing still run (uniform library, ADR
+            # 0001), after every saver and quickest first.
+            return (1, seconds)
+        pressure = 1.0 / max(drive[1] / drive[0], _SMART_MIN_FREE_SHARE) if drive else 1.0
+        return (0, -(saved / seconds) * pressure)
+
+    items.sort(key=_key)
 
 
 def apply_sort(sort_by: str, order: str) -> int:

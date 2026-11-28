@@ -379,9 +379,13 @@ def prioritize_queue(
     """
     Re-prioritize pending queue items by a given criterion.
     sort_by: 'file_size' | 'estimated_savings' | 'filename'
-           | 'fastest_first' | 'slowest_first' | 'default'
+           | 'fastest_first' | 'slowest_first' | 'smart' | 'default'
     order: 'desc' | 'asc'  (default: desc = largest first; ignored by the
-           fastest/slowest strategies, which embed their own direction)
+           fastest/slowest/smart strategies, which embed their own direction)
+
+    smart ranks by space freed per hour of encoding, weighted by how full the
+    file's drive is; conversions that free nothing follow, quickest first;
+    files whose output might not fit their drive wait at the end.
 
     fastest_first / slowest_first sort by estimated encode time, derived from
     each item's video duration and the learned average encode speed in history

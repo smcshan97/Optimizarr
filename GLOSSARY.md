@@ -100,6 +100,10 @@ _Avoid_: genre, category
 
 ## Upkeep
 
+**Smart sort**:
+The queue order that ranks files by space freed per hour of encoding, weighted by how full each file's drive is. Conversions that free nothing come after every saver, quickest first; a file whose output might not fit its drive waits until encodes free space. Re-applied after every encode.
+_Avoid_: impact sort, priority (the rank number it sets)
+
 **Queue check**:
 The automatic background pass that keeps the queue matching the files on disk and the current profiles.
 _Avoid_: rescan, maintenance button
