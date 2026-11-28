@@ -110,6 +110,31 @@ def _m12_scan_root_organize_companions(cursor):
     _add_column(cursor, "scan_roots", "organize_companions", "BOOLEAN DEFAULT 0")
 
 
+def _m13_queue_tq_size_ratio(cursor):
+    # The quality search's predicted output/source size, kept with the
+    # quality it was made for: the post-encode sanity check trusts it.
+    _add_column(cursor, "queue", "tq_size_ratio", "REAL")
+
+
+def _m14_photos(cursor):
+    # "Optimize photos" per library (ADR-0003), and which queue rows are
+    # photos — they take the photo job and skip the video queue checks.
+    _add_column(cursor, "scan_roots", "optimize_photos", "BOOLEAN DEFAULT 0")
+    _add_column(cursor, "queue", "media_kind", "TEXT DEFAULT 'video'")
+
+
+def _m15_history_speed_metrics(cursor):
+    # What drives an encode's speed, recorded per finished job so Fastest
+    # First can learn per-pixel speed instead of per-second-of-video. NULL on
+    # older rows: the estimator falls back to the duration ratio for those.
+    for column, decl in (("src_width", "INTEGER"), ("src_height", "INTEGER"),
+                         ("src_fps", "REAL"), ("src_codec", "TEXT"),
+                         ("src_bit_depth", "INTEGER"), ("src_bitrate_kbps", "REAL"),
+                         ("concurrent_jobs", "INTEGER"), ("tq_search_seconds", "REAL"),
+                         ("profile_fingerprint", "TEXT")):
+        _add_column(cursor, "history", column, decl)
+
+
 MIGRATIONS = [
     (1, "users.token_version", _m1_token_version),
     (2, "drop unused sessions/api_keys tables", _m2_drop_unused_auth_tables),
@@ -123,6 +148,10 @@ MIGRATIONS = [
     (10, "content classification + quiz labels", _m10_content_classification),
     (11, "profiles.denoise (split out of filters)", _m11_profile_denoise),
     (12, "scan_roots.organize_companions", _m12_scan_root_organize_companions),
+    (13, "queue.tq_size_ratio", _m13_queue_tq_size_ratio),
+    (14, "scan_roots.optimize_photos + queue.media_kind", _m14_photos),
+    (15, "history speed metrics (source size/fps, parallel jobs, search time)",
+     _m15_history_speed_metrics),
 ]
 
 SCHEMA_VERSION = MIGRATIONS[-1][0]

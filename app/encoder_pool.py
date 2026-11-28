@@ -71,25 +71,27 @@ class EncoderPool:
     def _run_serial(self):
         """Single job at a time (default). Unchanged proven behavior."""
         while self.is_running:
+            job = None
             if len(self.active_jobs) < 1:
-                item = db.get_next_pending_item()
+                photos = _photos_runnable()
+                item = db.get_next_pending_item(include_photos=photos)
                 if item:
                     profile = db.get_profile(item['profile_id'])
                     if profile:
                         resource_limits = self._load_resource_settings()
-                        job = _encoding_job_cls()(item['id'], profile, resource_limits)
+                        job = _job_cls_for(item)(item['id'], profile, resource_limits)
                         self.active_jobs.append(job)
                         try:
                             job.start()  # blocking
                         finally:
                             if job in self.active_jobs:
                                 self.active_jobs.remove(job)
-                        _after_job()
+                        _after_job(job)
                     else:
                         # Profile gone — fail the item so we don't spin on it
                         db.update_queue_item(item['id'], status='failed',
                                              error_message='Profile not found')
-                elif db.count_pending() == 0:
+                elif db.count_pending(include_photos=photos) == 0:
                     optimizarr_logger.app_logger.info("✓ Queue is empty")
                     try:
                         from app.notifications import notify_queue_empty
@@ -98,7 +100,8 @@ class EncoderPool:
                         pass
                     break
                 # else: pending items all waiting on retry backoff — keep looping
-            time.sleep(1)
+            if not _is_photo_job(job):
+                time.sleep(1)   # a photo takes ~1s: no pause between photos
 
     def _run_parallel(self, max_concurrent: int):
         """Run up to N jobs at once, gated by temperature headroom.
@@ -115,11 +118,12 @@ class EncoderPool:
                     self.active_jobs.remove(job)
 
             effective = self._effective_concurrency(max_concurrent)
+            photos = _photos_runnable()
 
             # Dispatch up to capacity
             while self.is_running and len(self.active_jobs) < effective:
                 exclude = [j.queue_item_id for j in self.active_jobs]
-                item = db.get_next_pending_item(exclude_ids=exclude)
+                item = db.get_next_pending_item(exclude_ids=exclude, include_photos=photos)
                 if not item:
                     break
                 profile = db.get_profile(item['profile_id'])
@@ -128,14 +132,14 @@ class EncoderPool:
                                          error_message='Profile not found')
                     continue
                 resource_limits = self._load_resource_settings()
-                job = _encoding_job_cls()(item['id'], profile, resource_limits)
+                job = _job_cls_for(item)(item['id'], profile, resource_limits)
                 th = threading.Thread(target=self._run_job, args=(job,), daemon=True)
                 job._thread = th
                 self.active_jobs.append(job)
                 th.start()
 
             # Termination: nothing running and nothing left to run
-            if not self.active_jobs and db.count_pending() == 0:
+            if not self.active_jobs and db.count_pending(include_photos=photos) == 0:
                 optimizarr_logger.app_logger.info("✓ Queue is empty")
                 try:
                     from app.notifications import notify_queue_empty
@@ -144,7 +148,7 @@ class EncoderPool:
                     pass
                 break
 
-            time.sleep(1)
+            time.sleep(0.2 if any(_is_photo_job(j) for j in self.active_jobs) else 1)
 
         # Wait for any in-flight jobs to finish/stop before releasing the slot
         for job in list(self.active_jobs):
@@ -164,7 +168,7 @@ class EncoderPool:
                     self.active_jobs.remove(job)
                 except ValueError:
                     pass
-            _after_job()
+            _after_job(job)
 
     def _load_max_concurrent(self) -> int:
         """Read the configured max concurrent jobs (schedule table), 1..8."""
@@ -274,9 +278,25 @@ class EncoderPool:
             job.stop(mark_cancelled=mark_cancelled)
 
 
-def _after_job():
+# A photo takes about a second, so the upkeep pass that follows every video
+# encode would run thousands of times through a photo library. After photo
+# jobs it runs at most this often.
+PHOTO_UPKEEP_SECONDS = 60
+_last_upkeep = 0.0
+
+
+def _is_photo_job(job) -> bool:
+    return type(job).__name__ == 'PhotoJob'
+
+
+def _after_job(job=None):
     """Between-encodes queue upkeep: drop vanished files, refresh stale rows,
     re-apply a remembered smart sort. See app.queue_maintenance."""
+    global _last_upkeep
+    now = time.monotonic()
+    if _is_photo_job(job) and now - _last_upkeep < PHOTO_UPKEEP_SECONDS:
+        return
+    _last_upkeep = now
     try:
         from app.queue_maintenance import after_encode
         after_encode()
@@ -287,3 +307,17 @@ def _after_job():
 def _encoding_job_cls():
     from app.encoder import EncodingJob
     return EncodingJob
+
+
+def _job_cls_for(item: Dict):
+    """Photo rows get the photo job (ADR-0003), everything else an encode."""
+    if item.get('media_kind') == 'photo':
+        from app.photos import PhotoJob
+        return PhotoJob
+    return _encoding_job_cls()
+
+
+def _photos_runnable() -> bool:
+    """Photos wait in the queue (not fail) while libjxl isn't installed."""
+    from app.photos import find_jxl_tools
+    return find_jxl_tools() is not None

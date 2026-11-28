@@ -14,7 +14,7 @@ class LibraryMixin:
                         stereo_enabled: bool = False, stereo_mode: str = "2d_to_3d",
                         stereo_format: str = "half_sbs", stereo_divergence: float = 2.0,
                         stereo_convergence: float = 0.5, stereo_depth_model: str = "Any_V2_S",
-                        organize_companions: bool = False) -> int:
+                        organize_companions: bool = False, optimize_photos: bool = False) -> int:
         """Create a new scan root."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
@@ -25,14 +25,14 @@ class LibraryMixin:
                      upscale_model, upscale_factor, upscale_key,
                      stereo_enabled, stereo_mode, stereo_format,
                      stereo_divergence, stereo_convergence, stereo_depth_model,
-                     organize_companions)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     organize_companions, optimize_photos)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (path, profile_id, library_type, enabled, recursive, show_in_stats,
                   upscale_enabled, upscale_trigger_below, upscale_target_height,
                   upscale_model, upscale_factor, upscale_key,
                   stereo_enabled, stereo_mode, stereo_format,
                   stereo_divergence, stereo_convergence, stereo_depth_model,
-                  organize_companions))
+                  organize_companions, optimize_photos))
             return cursor.lastrowid
     
     # Joins the linked folder watch so callers see watch_enabled / watch_id.
@@ -71,7 +71,7 @@ class LibraryMixin:
                         stereo_mode: str = None, stereo_format: str = None,
                         stereo_divergence: float = None, stereo_convergence: float = None,
                         stereo_depth_model: str = None,
-                        organize_companions: bool = None) -> bool:
+                        organize_companions: bool = None, optimize_photos: bool = None) -> bool:
         """Update a scan root."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
@@ -98,6 +98,7 @@ class LibraryMixin:
                 "stereo_convergence":     stereo_convergence,
                 "stereo_depth_model":     stereo_depth_model,
                 "organize_companions":    organize_companions,
+                "optimize_photos":        optimize_photos,
             }
             for col, val in field_map.items():
                 if val is not None:

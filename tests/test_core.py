@@ -614,24 +614,97 @@ class TestEncodeSpeedEstimation:
         plain-encode group."""
         fresh_db.add_history(file_path="/x/plain.mkv", encoding_time_seconds=7200,
                              duration_seconds=3600, codec='av1')
-        # 10-min video whose upscale+encode took ~42h → ratio 250
-        fresh_db.add_history(file_path="/x/up.mkv", encoding_time_seconds=150000,
+        # 10-min video whose upscale+encode took 5h → ratio 30
+        fresh_db.add_history(file_path="/x/up.mkv", encoding_time_seconds=18000,
                              duration_seconds=600, codec='av1', preprocessed=True)
         stats = fresh_db.get_encode_speed_stats()
         assert abs(stats['by_codec']['av1'] - 2.0) < 1e-9
         assert stats['samples'] == 1
-        assert abs(stats['preprocessed'] - 250.0) < 1e-9
+        assert abs(stats['preprocessed'] - 30.0) < 1e-9
         assert stats['preprocessed_samples'] == 1
 
         from app.scanner import estimate_encode_seconds
         # Preprocessed item uses the preprocessed ratio…
-        assert estimate_encode_seconds(600, 'av1', stats, preprocessed=True) == 150000
+        assert estimate_encode_seconds(600, 'av1', stats, preprocessed=True) == 18000
         # …plain item uses the codec ratio
         assert estimate_encode_seconds(600, 'av1', stats) == 1200
 
+    def test_speed_stats_preprocessed_ignores_wall_clock_rows(self, fresh_db):
+        """Legacy upscale rows timed by wall clock (a 34s clip "taking" 46h,
+        a 700s one 35 days) are not speed measurements. Left in, their median
+        priced a 3-minute upscale at ~105h and sank every upscale to the end
+        of Fastest First, where none ever ran to correct it. Real history."""
+        legacy = [(182502, 1574.8), (329778, 114.4), (166278, 34.2),
+                  (3042104, 700.2), (999428, 377.0), (50192, 140.0)]
+        for i, (secs, dur) in enumerate(legacy):
+            fresh_db.add_history(file_path=f"/x/old{i}.mkv", encoding_time_seconds=secs,
+                                 duration_seconds=dur, codec='av1', preprocessed=True)
+        # The one upscale timed by the monotonic, pause-aware clock: 4.1×
+        fresh_db.add_history(file_path="/x/new.mkv", encoding_time_seconds=6536,
+                             duration_seconds=1601.0, codec='av1', preprocessed=True)
+        stats = fresh_db.get_encode_speed_stats()
+        assert stats['preprocessed_samples'] == 1
+        assert abs(stats['preprocessed'] - 6536 / 1601.0) < 1e-9
+
+    def test_speed_stats_follow_recent_encodes(self, fresh_db):
+        """Speed is learned from the most recent encodes, so a faster preset
+        or new hardware shows up within a day, not after months of history
+        are outvoted (real library: 2.2× in Oct → 0.82× in Nov)."""
+        fresh_db.create_profile(name="AV1", codec='av1', encoder='svt_av1',
+                                quality=28, audio_codec='aac')
+        for i in range(120):     # months at 2.0×…
+            fresh_db.add_history(file_path=f"/x/old{i}.mkv", profile_name="AV1",
+                                 encoding_time_seconds=2400, duration_seconds=1200, codec='av1')
+        for i in range(60):      # …then the machine got faster: 0.5×
+            fresh_db.add_history(file_path=f"/x/new{i}.mkv", profile_name="AV1",
+                                 encoding_time_seconds=600, duration_seconds=1200, codec='av1')
+        stats = fresh_db.get_encode_speed_stats()
+        assert abs(stats['by_codec']['av1'] - 0.5) < 1e-9
+        assert abs(list(stats['by_profile'].values())[0] - 0.5) < 1e-9
+        assert abs(stats['overall'] - 0.5) < 1e-9
+        assert stats['samples'] == 180
+
+    def test_finished_encode_records_speed_metrics(self, fresh_db, monkeypatch, tmp_path):
+        """Each finished encode stores what drives its speed — source size,
+        framerate, codec, bit depth, bitrate, parallel jobs, quality-search
+        time and the profile's settings — so the estimator can learn them."""
+        import app.encoder as enc
+        monkeypatch.setattr(enc, 'db', fresh_db)
+        src = tmp_path / "ep.mkv"
+        src.write_bytes(b"o" * 1000)
+        (tmp_path / "ep_optimized.mkv").write_bytes(b"e" * 600)
+        job, _ = TestDestinationCollision._job(None, enc, fresh_db, src)
+        job.queue_item['current_specs'] = {
+            'width': 1920, 'height': 1080, 'framerate': 23.976, 'codec': 'hevc',
+            'bit_depth': 10, 'bit_rate': 8_000_000, 'duration': 1200}
+        job._tq_search_seconds = 95.0
+        job._concurrent_jobs = 2
+        job._finalize_encoding()
+
+        row = fresh_db.get_stats_dashboard()['recent'][0]
+        assert (row['src_width'], row['src_height']) == (1920, 1080)
+        assert row['src_fps'] == 23.976
+        assert row['src_codec'] == 'hevc'
+        assert row['src_bit_depth'] == 10
+        assert row['src_bitrate_kbps'] == 8000
+        assert row['concurrent_jobs'] == 2
+        assert row['tq_search_seconds'] == 95.0
+        from app.scanner import profile_speed_fingerprint
+        assert row['profile_fingerprint'] == profile_speed_fingerprint(job.profile)
+
+    def test_profile_fingerprint_tracks_speed_settings_only(self):
+        """Editing the preset or quality changes the fingerprint (old speeds
+        stop counting); renaming or toggling the default does not."""
+        from app.scanner import profile_speed_fingerprint as fp
+        base = {'name': 'A', 'encoder': 'svt_av1', 'preset': '6', 'quality': 30,
+                'is_default': 1, 'audio_codec': 'aac'}
+        assert fp(base) == fp(dict(base, name='Renamed', is_default=0))
+        assert fp(base) != fp(dict(base, preset='4'))
+        assert fp(base) != fp(dict(base, quality=24))
+
     def test_speed_stats_ratio_clamp(self, fresh_db):
-        """A plain-group median beyond sanity bounds is clamped (only the
-        preprocessed group may legitimately exceed 100×)."""
+        """A plain-group median beyond sanity bounds is clamped (preprocessed
+        rows past 100× are dropped instead — see the wall-clock test)."""
         fresh_db.add_history(file_path="/x/bad.mkv", encoding_time_seconds=1000000,
                              duration_seconds=100, codec='av1')  # ratio 10000
         stats = fresh_db.get_encode_speed_stats()
@@ -677,6 +750,56 @@ class TestQueueEta:
         assert groups['h265']['unknown_count'] == 1
         assert groups['av1']['total_duration'] == 900
         assert groups['av1']['unknown_count'] == 0
+
+    def test_pending_eta_uses_profile_speed(self, fresh_db, monkeypatch):
+        """The queue-total ETA prices each item at its own profile's speed,
+        matching the per-row ETAs and the Fastest First order."""
+        from app.api import queue_routes
+        monkeypatch.setattr(queue_routes, 'db', fresh_db)
+        fast = fresh_db.create_profile(name="Fast AV1", codec='av1', encoder='svt_av1',
+                                       quality=30, audio_codec='aac')
+        slow = fresh_db.create_profile(name="Slow AV1", codec='av1', encoder='svt_av1',
+                                       quality=24, audio_codec='aac')
+        for i in range(5):
+            fresh_db.add_history(file_path=f"/x/f{i}.mkv", profile_name="Fast AV1",
+                                 encoding_time_seconds=360, duration_seconds=1200, codec='av1')
+            fresh_db.add_history(file_path=f"/x/s{i}.mkv", profile_name="Slow AV1",
+                                 encoding_time_seconds=2400, duration_seconds=1200, codec='av1')
+        fresh_db.add_to_queue(file_path="/x/a.mkv", profile_id=fast,
+                              duration_seconds=1800, target_specs={'codec': 'av1'})
+        fresh_db.add_to_queue(file_path="/x/b.mkv", profile_id=slow,
+                              duration_seconds=1200, target_specs={'codec': 'av1'})
+        eta, unknown = queue_routes.compute_pending_eta()
+        assert eta == 1800 * 0.3 + 1200 * 2.0
+        assert unknown == 0
+
+    def test_pending_eta_matches_item_estimates(self, fresh_db, monkeypatch):
+        """The header's queue total is the sum of the per-row estimates,
+        including per-pixel speed and a pending quality search."""
+        from app.api import queue_routes
+        from app.scanner import estimate_item_seconds, profile_speed_fingerprint
+        monkeypatch.setattr(queue_routes, 'db', fresh_db)
+        pid = fresh_db.create_profile(name="TQ", codec='av1', encoder='svt_av1',
+                                      quality=28, audio_codec='aac', target_vmaf=93)
+        fp = profile_speed_fingerprint(fresh_db.get_profile(pid))
+        for i in range(5):
+            fresh_db.add_history(file_path=f"/x/t{i}.mkv", profile_name="TQ", codec='av1',
+                                 encoding_time_seconds=600, duration_seconds=1200,
+                                 src_width=1920, src_height=1080, src_fps=24.0,
+                                 tq_search_seconds=120.0, profile_fingerprint=fp)
+        fresh_db.add_to_queue(file_path="/x/sd.mkv", profile_id=pid, duration_seconds=1800,
+                              target_specs={'codec': 'av1'},
+                              current_specs={'width': 640, 'height': 480, 'duration': 1800})
+        fresh_db.add_to_queue(file_path="/x/uhd.mkv", profile_id=pid, duration_seconds=600,
+                              target_specs={'codec': 'av1'},
+                              current_specs={'width': 3840, 'height': 2160,
+                                             'framerate': 60, 'duration': 600})
+        stats = fresh_db.get_encode_speed_stats()
+        expected = sum(estimate_item_seconds(i, stats)
+                       for i in fresh_db.get_queue_items(status='pending'))
+        eta, unknown = queue_routes.compute_pending_eta(stats)
+        assert eta == round(expected)
+        assert unknown == 0
 
     def test_attach_eta_envelope(self, fresh_db, monkeypatch):
         """Per-item ETAs use history speed; processing scales by progress."""
@@ -1822,12 +1945,12 @@ class TestEncoderSingleLoop:
 
         gate = threading.Event()
         entered = []
-        def fake_next():
+        def fake_next(**_):
             entered.append(1)
             gate.wait(timeout=3)   # hold the loop body open
             return None
         monkeypatch.setattr(enc.db, 'get_next_pending_item', fake_next)
-        monkeypatch.setattr(enc.db, 'count_pending', lambda: 0)
+        monkeypatch.setattr(enc.db, 'count_pending', lambda **_: 0)
 
         threads = [threading.Thread(target=pool.process_queue) for _ in range(6)]
         for t in threads:
@@ -1846,8 +1969,8 @@ class TestEncoderSingleLoop:
         """is_running is always cleared on loop exit (no wedged 'running')."""
         import app.encoder as enc
         pool = enc.EncoderPool()
-        monkeypatch.setattr(enc.db, 'get_next_pending_item', lambda: None)
-        monkeypatch.setattr(enc.db, 'count_pending', lambda: 0)
+        monkeypatch.setattr(enc.db, 'get_next_pending_item', lambda **_: None)
+        monkeypatch.setattr(enc.db, 'count_pending', lambda **_: 0)
         monkeypatch.setattr('app.notifications.notify_queue_empty', lambda: None)
         monkeypatch.setattr('app.scanner.cleanup_orphaned_outputs', lambda *a, **k: 0)
         pool.process_queue()              # empty queue → runs once, breaks
@@ -1974,7 +2097,7 @@ class TestConcurrency:
         # Two pending items; effective concurrency pinned to 2
         items = {1: {'id': 1, 'profile_id': 1}, 2: {'id': 2, 'profile_id': 1}}
         remaining = dict(items)
-        def fake_next(exclude_ids=None):
+        def fake_next(exclude_ids=None, **_):
             ex = set(exclude_ids or [])
             for i in sorted(remaining):
                 if i not in ex:
@@ -1982,7 +2105,7 @@ class TestConcurrency:
             return None
         monkeypatch.setattr(enc.db, 'get_next_pending_item', fake_next)
         monkeypatch.setattr(enc.db, 'get_profile', lambda pid: {'name': 'P', 'codec': 'av1', 'container': 'mkv'})
-        monkeypatch.setattr(enc.db, 'count_pending', lambda: len(remaining))
+        monkeypatch.setattr(enc.db, 'count_pending', lambda **_: len(remaining))
         monkeypatch.setattr(pool, '_load_resource_settings', lambda: {})
         monkeypatch.setattr(pool, '_effective_concurrency', lambda mc: 2)
 
@@ -2067,6 +2190,103 @@ class TestFastestFirstFallback:
         queue_routes.prioritize_queue(
             {'sort_by': 'fastest_first', 'order': 'asc'}, current_user={})
         assert fresh_db.get_queue_item(short)['priority'] < fresh_db.get_queue_item(bigunknown)['priority']
+
+    def _two_items_one_profile(self, fresh_db, monkeypatch):
+        from app.api import queue_routes
+        from app import queue_maintenance
+        from app.scanner import profile_speed_fingerprint
+        monkeypatch.setattr(queue_routes, 'db', fresh_db)
+        monkeypatch.setattr(queue_maintenance, 'db', fresh_db)
+        pid = fresh_db.create_profile(name="AV1", codec='av1', encoder='svt_av1',
+                                      quality=28, audio_codec='aac')
+        return queue_routes, pid, profile_speed_fingerprint(fresh_db.get_profile(pid))
+
+    def test_speed_learned_per_pixel(self, fresh_db, monkeypatch):
+        """Once encodes record their source size and framerate, cost follows
+        pixels pushed: a 30-min 480p file beats a 10-min 4K60 one, though a
+        per-second-of-video ratio ranks them the other way round."""
+        queue_routes, pid, fp = self._two_items_one_profile(fresh_db, monkeypatch)
+        for i in range(5):   # 1080p24 at 0.5× realtime
+            fresh_db.add_history(file_path=f"/x/h{i}.mkv", profile_name="AV1", codec='av1',
+                                 encoding_time_seconds=600, duration_seconds=1200,
+                                 src_width=1920, src_height=1080, src_fps=24.0,
+                                 profile_fingerprint=fp)
+        sd = fresh_db.add_to_queue(
+            file_path="/x/sd.mkv", profile_id=pid, duration_seconds=1800,
+            target_specs={'codec': 'av1'},
+            current_specs={'width': 640, 'height': 480, 'framerate': 24.0, 'duration': 1800})
+        uhd = fresh_db.add_to_queue(
+            file_path="/x/uhd.mkv", profile_id=pid, duration_seconds=600,
+            target_specs={'codec': 'av1'},
+            current_specs={'width': 3840, 'height': 2160, 'framerate': 60.0, 'duration': 600})
+        queue_routes.prioritize_queue(
+            {'sort_by': 'fastest_first', 'order': 'asc'}, current_user={})
+        # 480p: 1800×24×0.31MP ≈ 13k MPF;  4K60: 600×60×8.3MP ≈ 299k MPF
+        assert fresh_db.get_queue_item(sd)['priority'] < fresh_db.get_queue_item(uhd)['priority']
+
+    def test_editing_profile_drops_its_old_speeds(self, fresh_db, monkeypatch):
+        """After a preset/quality edit only encodes under the new settings
+        speak for the profile; encodes from before fingerprints existed
+        (NULL) still count."""
+        _, pid, fp = self._two_items_one_profile(fresh_db, monkeypatch)
+        for i in range(10):   # under the old preset: 2.0×
+            fresh_db.add_history(file_path=f"/x/old{i}.mkv", profile_name="AV1", codec='av1',
+                                 encoding_time_seconds=2400, duration_seconds=1200,
+                                 profile_fingerprint='stale0000000')
+        assert pid not in fresh_db.get_encode_speed_stats()['by_profile']
+        for i in range(5):    # pre-fingerprint rows and current-settings rows: 0.5×
+            fresh_db.add_history(file_path=f"/x/new{i}.mkv", profile_name="AV1", codec='av1',
+                                 encoding_time_seconds=600, duration_seconds=1200,
+                                 profile_fingerprint=fp if i % 2 else None)
+        assert fresh_db.get_encode_speed_stats()['by_profile'][pid] == 0.5
+
+    def test_quality_search_time_added_until_searched(self, fresh_db, monkeypatch):
+        """The VMAF quality search runs before the encode clock. Its learned
+        cost is added to items that still need one, not to items whose
+        quality is already cached."""
+        from app.scanner import estimate_item_seconds, profile_speed_fingerprint
+        pid = fresh_db.create_profile(name="TQ", codec='av1', encoder='svt_av1',
+                                      quality=28, audio_codec='aac', target_vmaf=93)
+        fp = profile_speed_fingerprint(fresh_db.get_profile(pid))
+        for i in range(5):
+            fresh_db.add_history(file_path=f"/x/t{i}.mkv", profile_name="TQ", codec='av1',
+                                 encoding_time_seconds=600, duration_seconds=1200,
+                                 tq_search_seconds=300.0, profile_fingerprint=fp)
+        stats = fresh_db.get_encode_speed_stats()
+        item = {'profile_id': pid, 'duration_seconds': 1200,
+                'target_specs': {'codec': 'av1'}, 'current_specs': {}}
+        searched = dict(item, tq_quality=27)
+        assert estimate_item_seconds(searched, stats) == 600
+        assert estimate_item_seconds(item, stats) == 900
+
+    def test_speed_learned_per_profile(self, fresh_db, monkeypatch):
+        """Two profiles can share a codec yet differ 2.5× in speed (real
+        library, Nov 2026: 0.32× vs 0.82× realtime, both AV1). A 30-min
+        episode on the fast profile finishes before a 20-min one on the slow
+        profile, so it must rank first."""
+        from app.api import queue_routes
+        from app import queue_maintenance
+        monkeypatch.setattr(queue_routes, 'db', fresh_db)
+        monkeypatch.setattr(queue_maintenance, 'db', fresh_db)
+        fast = fresh_db.create_profile(name="Fast AV1", codec='av1', encoder='svt_av1',
+                                       quality=30, audio_codec='aac')
+        slow = fresh_db.create_profile(name="Slow AV1", codec='av1', encoder='svt_av1',
+                                       quality=24, audio_codec='aac')
+        for i in range(5):
+            fresh_db.add_history(file_path=f"/x/f{i}.mkv", profile_name="Fast AV1",
+                                 encoding_time_seconds=360, duration_seconds=1200, codec='av1')
+            fresh_db.add_history(file_path=f"/x/s{i}.mkv", profile_name="Slow AV1",
+                                 encoding_time_seconds=2400, duration_seconds=1200, codec='av1')
+
+        long_fast = fresh_db.add_to_queue(file_path="/x/ep30.mkv", profile_id=fast,
+                                          duration_seconds=1800, target_specs={'codec': 'av1'})
+        short_slow = fresh_db.add_to_queue(file_path="/x/ep20.mkv", profile_id=slow,
+                                           duration_seconds=1200, target_specs={'codec': 'av1'})
+
+        queue_routes.prioritize_queue(
+            {'sort_by': 'fastest_first', 'order': 'asc'}, current_user={})
+        # 1800s × 0.3 = 9 min  vs  1200s × 2.0 = 40 min
+        assert fresh_db.get_queue_item(long_fast)['priority'] < fresh_db.get_queue_item(short_slow)['priority']
 
 
 # ---------------------------------------------------------------------------
@@ -3115,6 +3335,18 @@ class TestUpscaleCostModel:
         assert upscale_work_mpf(self.SD, json.dumps({'enabled': False})) == 0.0
         assert upscale_work_mpf({}, plan) == 0.0
 
+    def test_work_mpf_ignores_timebase_framerate(self):
+        """ffprobe sometimes reports a container timebase (90000) as the
+        framerate. Taken literally it priced a 14-minute clip at 3,706h;
+        treat it like a missing rate (24fps). Real high rates still count."""
+        from app.scanner import upscale_work_mpf
+
+        plan = json.dumps({'enabled': True, 'factor': 2})
+        bogus = dict(self.SD, framerate=90000.0)
+        assert upscale_work_mpf(bogus, plan) == upscale_work_mpf(self.SD, plan)
+        hfr = dict(self.SD, framerate=120.0)
+        assert abs(upscale_work_mpf(hfr, plan) / upscale_work_mpf(self.SD, plan) - 5.0) < 1e-6
+
     def test_short_4k_upscale_outranks_long_sd_upscale(self):
         """The bug this replaces: a duration-based ratio ranked a 2-hour SD
         upscale as far slower than a 10-minute 4K one. It is not."""
@@ -3755,7 +3987,7 @@ class TestProfileConformance:
         nvenc = self._cmd(monkeypatch, encoder='nvenc_h265', max_bitrate_kbps=5000)
         assert '--encopts' not in nvenc
 
-    def _finalize(self, fresh_db, monkeypatch, tmp_path, new_bytes, unmet):
+    def _finalize(self, fresh_db, monkeypatch, tmp_path, new_bytes, unmet, predicted=None):
         import app.encoder as enc
         monkeypatch.setattr(enc, 'db', fresh_db)
         src = tmp_path / "ep.mkv"
@@ -3763,6 +3995,8 @@ class TestProfileConformance:
         out = tmp_path / "ep_optimized.mkv"
         out.write_bytes(b"e" * new_bytes)
         job, qid = TestDestinationCollision._job(None, enc, fresh_db, src)
+        if predicted is not None:
+            fresh_db.update_queue_item(qid, tq_quality=20, tq_size_ratio=predicted)
         job._unmet = unmet
         job._finalize_encoding()
         return src, fresh_db.get_queue_item(qid)
@@ -3780,10 +4014,105 @@ class TestProfileConformance:
         assert "doesn't meet the profile (codec h264 → av1)" in item['error_message']
         assert src.read_bytes() == b"o" * 1000
 
+    def test_conversion_past_3x_kept_when_search_predicted_it(self, fresh_db, monkeypatch, tmp_path):
+        """Samples predicted 2.9x, the file landed at 3.15x: consistent with
+        the search, so not a broken encode (three such conversions here were
+        thrown away at 3.12-3.18x after predictions of 2.6-3.0x)."""
+        src, item = self._finalize(fresh_db, monkeypatch, tmp_path, 3150,
+                                   ['codec h264 → av1'], predicted=2.9)
+        assert item['status'] == 'completed'
+        assert src.read_bytes() == b"e" * 3150
+
+    def test_conversion_far_past_its_prediction_is_broken(self, fresh_db, monkeypatch, tmp_path):
+        """Over 3x and 1.75x what the samples predicted — past the worst miss
+        measured here (1.57x): still treated as a broken encode."""
+        src, item = self._finalize(fresh_db, monkeypatch, tmp_path, 3500,
+                                   ['codec h264 → av1'], predicted=2.0)
+        assert item['status'] == 'kept_original'
+        assert src.read_bytes() == b"o" * 1000
+
+    def test_prediction_over_3x_does_not_excuse_it(self, fresh_db, monkeypatch, tmp_path):
+        """Nothing fit under the cap, so the search settled above it: the
+        sanity ratio applies as before."""
+        _, item = self._finalize(fresh_db, monkeypatch, tmp_path, 3300,
+                                 ['codec h264 → av1'], predicted=3.4)
+        assert item['status'] == 'kept_original'
+
+    def test_kept_conversion_not_requeued_by_next_sweep(self, fresh_db, monkeypatch, tmp_path):
+        """The encoder just judged it under the current policy: the sweep
+        re-queuing it re-ran the same encode with the cached quality for the
+        same result (each such file here was encoded twice, one five times)."""
+        from app import queue_maintenance as qm
+        src, item = self._finalize(fresh_db, monkeypatch, tmp_path, 3100, ['codec h264 → av1'])
+        assert item['status'] == 'kept_original'
+        monkeypatch.setattr(qm, 'db', fresh_db)
+        monkeypatch.setattr(fresh_db, 'get_profile', lambda pid: {'name': 'P', 'codec': 'av1',
+                                                                  'container': 'mkv'})
+        sc = TestQueueMaintenance._FakeScanner({'codec': 'h264', 'height': 720, 'framerate': 30})
+        assert qm.recheck_finished(sc, {}) == 0
+        assert fresh_db.get_queue_item(item['id'])['status'] == 'kept_original'
+
     def test_conforming_source_still_needs_savings(self, fresh_db, monkeypatch, tmp_path):
         src, item = self._finalize(fresh_db, monkeypatch, tmp_path, 980, [])
         assert item['status'] == 'kept_original'
         assert 'already meets the profile' in item['error_message']
+
+    def _search(self, fresh_db, monkeypatch, tmp_path, unmet):
+        """Run the encoder's quality search with HandBrake and ffmpeg faked:
+        VMAF 95 needs q20, where a sample is 3.2x the source's."""
+        import math
+        import re
+        import app.encoder as enc
+        import app.target_quality as tq
+        from app.scanner import scanner
+        monkeypatch.setattr(enc, 'db', fresh_db)
+        src = tmp_path / "lean.mp4"
+        src.write_bytes(b"o" * 1000)
+        qid = fresh_db.add_to_queue(file_path=str(src), root_id=1, profile_id=1,
+                                    current_specs={'codec': 'h264', 'bit_depth': 8},
+                                    target_specs={})
+        job = enc.EncodingJob(qid, {'name': 'p', 'codec': 'av1', 'encoder': 'svt_av1_10bit',
+                                    'quality': 28, 'container': 'mkv', 'target_vmaf': 95.0})
+        job._unmet = unmet
+        monkeypatch.setattr(scanner, '_probe_with_ffprobe',
+                            lambda p: {'duration': 600, 'width': 1280, 'height': 720})
+
+        def vmaf(q):
+            return 96 - (q - 15) * 0.2
+
+        class Proc:
+            def __init__(self, cmd, **k):
+                self.cmd, self.returncode, self.err = cmd, 0, ""
+                if 'HandBrakeCLI' in cmd[0] or '--quality' in cmd:
+                    q = int(cmd[cmd.index('--quality') + 1])
+                    out = cmd[cmd.index('-o') + 1]
+                    Path(out).write_bytes(b"e" * int(1000 * 4.5 * math.exp(-0.07 * (q - 15))))
+                elif '-lavfi' in cmd:
+                    q = int(re.search(r"enc_(\d+)_", cmd[cmd.index('-i') + 1]).group(1))
+                    self.err = f"VMAF score: {vmaf(q):.2f}\nXPSNR  y: 38.0"
+                else:                              # sample cut (stream copy)
+                    Path(cmd[-1]).write_bytes(b"s" * 1000)
+
+            def wait(self, timeout=None):
+                return 0
+
+            def communicate(self, timeout=None):
+                return "", self.err
+        monkeypatch.setattr(tq.subprocess, 'Popen', Proc)
+        outcome = job._run_target_quality()
+        return job, outcome, fresh_db.get_queue_item(qid)
+
+    def test_conversion_search_is_size_capped(self, fresh_db, monkeypatch, tmp_path):
+        job, outcome, item = self._search(fresh_db, monkeypatch, tmp_path, ['codec h264 → av1'])
+        assert outcome is None
+        assert job._tq_quality == 21 and item['tq_quality'] == 21
+        assert 'Quality capped by size' in job._notice_text()
+
+    def test_savings_search_is_not_size_capped(self, fresh_db, monkeypatch, tmp_path):
+        """On-profile files aren't capped — they're skipped for size instead."""
+        job, outcome, item = self._search(fresh_db, monkeypatch, tmp_path, [])
+        assert outcome == 'skip' and item['status'] == 'kept_original'
+        assert 'Quality capped' not in (job._notice_text() or '')
 
 
 class TestFilterArgs:
@@ -3894,6 +4223,17 @@ class TestFinishedConformanceSweep:
         fresh_db.update_queue_item(item, status='kept_original')
         assert qm.recheck_finished(sc, {}) == 0          # no loop
         assert sc.calls == 1
+
+    def test_requeued_file_redoes_its_quality_search(self, fresh_db, monkeypatch, tmp_path):
+        """Re-queued because the rule changed: the cached search was made
+        under the old one (and has no size prediction), so it is dropped."""
+        qm, _ = self._setup(fresh_db, monkeypatch)
+        item, _ = self._finished(fresh_db, tmp_path, "c.mp4", status='kept_original')
+        fresh_db.update_queue_item(item, tq_quality=17, tq_vmaf=94.1, tq_xpsnr=23.6)
+        sc = self._scanner({'codec': 'h264', 'height': 720, 'framerate': 30})
+        assert qm.recheck_finished(sc, {}) == 1
+        row = fresh_db.get_queue_item(item)
+        assert row['tq_quality'] is None and row['tq_size_ratio'] is None
 
     def test_on_profile_stamped_not_reprobed(self, fresh_db, monkeypatch, tmp_path):
         qm, _ = self._setup(fresh_db, monkeypatch)
@@ -4027,6 +4367,71 @@ class TestConversionSearch:
         assert r['quality'] == 15 and not r['met_target']
         assert len(calls) <= 3
 
+    def test_plateau_stops_at_the_cheaper_point(self):
+        """Lean H.264 source (shape of a real search here: 94.45 @ q18 / 323%,
+        94.91 @ q15 / 424%): below the target, each step buys a fraction of a
+        VMAF point for a much bigger file. The search stops at the plateau and
+        keeps the cheaper of the two points instead of sliding to q15."""
+        import math
+        from app.target_quality import search
+
+        def ev(q):
+            return 94.91 - (q - 15) * 0.153, 4.24 * math.exp(-0.09 * (q - 15)), 30.0
+        r = search(ev, 15, 55, 28, target=95.0, convert=True)
+        assert r['plateau'] and not r['met_target']
+        assert r['quality'] == 19
+
+    def test_steep_curve_is_not_a_plateau(self):
+        from app.target_quality import search
+        r = search(self._measured, 15, 55, 28, target=95.0, convert=True)
+        assert not r['plateau'] and r['quality'] == 39
+
+    def test_conversion_capped_at_max_ratio(self):
+        """The target is met only at 3.2x the source: the quality backs off to
+        the best point that stays within max_ratio, so the full encode isn't
+        one the sanity check would throw away."""
+        import math
+        from app.target_quality import search
+
+        def ev(q):
+            return 96 - (q - 15) * 0.2, 4.5 * math.exp(-0.07 * (q - 15)), 30.0
+        r = search(ev, 15, 55, 28, target=95.0, convert=True, max_ratio=3.0)
+        assert r['size_capped'] and not r['met_target']
+        assert r['quality'] == 21 and r['size_ratio'] <= 3.0
+        assert len(r['evaluations']) <= 4
+
+    def test_size_cap_searches_up_when_nothing_seen_fits(self):
+        import math
+        from app.target_quality import search
+        calls = []
+
+        def ev(q):
+            calls.append(q)
+            return 95.5 - (q - 15) * 0.5, 6 * math.exp(-0.07 * (q - 15)), 30.0
+        r = search(ev, 15, 55, 16, target=95.0, convert=True, max_ratio=3.0)
+        assert r['size_capped'] and r['quality'] == 25
+        assert r['size_ratio'] <= 3.0
+        assert len(calls) <= 4
+
+    def test_size_cap_stays_inside_the_range(self):
+        """Too big even at the smallest-output end: settle there, never
+        evaluate past it."""
+        from app.target_quality import search
+        calls = []
+
+        def ev(q):
+            calls.append(q)
+            return 96.0, 5.0, 30.0
+        r = search(ev, 15, 55, 54, target=95.0, convert=True, max_ratio=3.0)
+        assert r['size_capped'] and r['quality'] == 55
+        assert max(calls) <= 55
+
+    def test_within_max_ratio_is_untouched(self):
+        from app.target_quality import search
+        r = search(self._curve, 15, 55, 28, target=95.0, convert=True, max_iter=8,
+                   max_ratio=3.0)
+        assert r['met_target'] and r['quality'] == 26 and not r['size_capped']
+
 
 class TestLearnedStartQuality:
     """The quality search starts where similar finished files ended."""
@@ -4059,6 +4464,26 @@ class TestLearnedStartQuality:
                 return "", "[Parsed_libvmaf_7] VMAF score: 93.51\nXPSNR  y: 38.1234 u: 40.0"
         monkeypatch.setattr(tq.subprocess, 'Popen', lambda *a, **k: P())
         assert tq.quality_scores('d', 'r', 1920, 1080, lambda p: None) == (93.51, 38.1234)
+
+    def test_xpsnr_scored_at_8_bit(self, monkeypatch):
+        """FFmpeg's 10-bit xpsnr returns 2-5 dB on some content (portrait
+        phone clips here) where 8-bit gives 29-37 and PSNR ~41; on normal
+        content the two agree within 0.6 dB. VMAF stays at 10-bit."""
+        import re
+        import app.target_quality as tq
+        seen = {}
+
+        class P:
+            def __init__(self, cmd, **k):
+                seen['graph'] = cmd[cmd.index('-lavfi') + 1]
+
+            def communicate(self, timeout=None):
+                return "", ""
+        monkeypatch.setattr(tq.subprocess, 'Popen', P)
+        tq.quality_scores('d', 'r', 1920, 1080, lambda p: None)
+        graph = seen['graph']
+        for label in re.search(r"\[(\w+)\]\[(\w+)\]xpsnr", graph).groups():
+            assert re.search(rf"format=yuv420p\[{label}\]", graph), graph
 
 
 class TestPresetDefault:
@@ -4555,3 +4980,322 @@ class TestAdoptFinishedOutput:
             fresh_db, monkeypatch, tmp_path,
             {'codec': 'h265', 'height': 1080, 'resolution': '1920x1080', 'duration': 600})
         assert len(ran) == 1                                  # wrong codec: encode
+
+
+# ---------------------------------------------------------------------------
+# Photos — JPEG/PNG converted to lossless JPEG XL (ADR-0003)
+# ---------------------------------------------------------------------------
+
+def _png_bytes(animated: bool = False) -> bytes:
+    """A minimal PNG chunk layout; animated ones carry acTL before IDAT."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+    body = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    if animated:
+        body += chunk(b"acTL", struct.pack(">II", 2, 0))
+    body += chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + body
+
+
+class TestPhotoRules:
+    """What counts as a photo, artwork or a Live Photo clip (GLOSSARY)."""
+
+    def _touch(self, root, *names, data=b"x"):
+        for n in names:
+            p = root / n
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+
+    def test_photos_are_jpeg_and_png_but_not_artwork_or_other_formats(self, tmp_path):
+        from app.photos import find_photos
+        self._touch(tmp_path, "IMG_1.JPG", "IMG_2.jpeg", "sub/IMG_4.jpg",
+                    "IMG_3.HEIC", "anim.gif", "edit.psd", "done.jxl",
+                    "Movie.mkv", "Movie.jpg", "Movie-poster.jpg",
+                    "poster.jpg", "fanart.png", "folder.jpg",
+                    "Show/Season01/season01-poster.jpg")
+        (tmp_path / "shot.png").write_bytes(_png_bytes())
+        (tmp_path / "moving.png").write_bytes(_png_bytes(animated=True))
+        found = {Path(p).relative_to(tmp_path).as_posix() for p in find_photos(str(tmp_path))}
+        assert found == {"IMG_1.JPG", "IMG_2.jpeg", "sub/IMG_4.jpg", "shot.png"}
+
+    def test_non_recursive_library_only_sees_its_top_folder(self, tmp_path):
+        from app.photos import find_photos
+        self._touch(tmp_path, "top.jpg", "sub/deep.jpg")
+        assert [Path(p).name for p in find_photos(str(tmp_path), recursive=False)] == ["top.jpg"]
+
+    def test_live_photo_clips_are_not_library_videos(self, tmp_path, scanner):
+        self._touch(tmp_path, "IMG_1.MOV", "IMG_1.HEIC", "IMG_2.mov", "IMG_2.jxl",
+                    "IMG_3.MOV", "Holiday.mp4")
+        found = {Path(p).name for p in scanner.discover_video_files(str(tmp_path))}
+        assert found == {"IMG_3.MOV", "Holiday.mp4"}
+
+    def test_a_live_photos_still_is_a_photo_but_a_movies_same_name_jpg_is_artwork(self, tmp_path):
+        from app.photos import find_photos
+        self._touch(tmp_path, "IMG_5.JPG", "IMG_5.MOV", "Film.mkv", "Film.jpg", "Clip.mp4", "Clip.jpg")
+        assert {Path(p).name for p in find_photos(str(tmp_path))} == {"IMG_5.JPG"}
+
+    def test_organizer_leaves_live_photo_pairs_alone(self, tmp_path):
+        from app.organizer import organize_tree
+        self._touch(tmp_path, "IMG_1.MOV", "IMG_1.JPG")
+        assert organize_tree(str(tmp_path)) == []
+        assert (tmp_path / "IMG_1.MOV").exists() and (tmp_path / "IMG_1.JPG").exists()
+
+
+class _FakeJxlTools:
+    """Stands in for cjxl/djxl/ffmpeg: a .jxl holds b"JXL:" + the source."""
+
+    def __init__(self, refuse=None, readable=True, corrupt_restore=False):
+        self.refuse, self.is_readable, self.corrupt = refuse, readable, corrupt_restore
+
+    def encode(self, src, dst):
+        if self.refuse:
+            return self.refuse
+        Path(dst).write_bytes(b"JXL:" + Path(src).read_bytes()[: max(1, Path(src).stat().st_size // 2)])
+        self._full = Path(src).read_bytes()
+        return None
+
+    def decode(self, src, dst):
+        Path(dst).write_bytes(self._full + (b"!" if self.corrupt else b""))
+        return None
+
+    def pixels(self, path):
+        import hashlib
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+    def readable(self, path):
+        return self.is_readable
+
+
+class TestPhotoConversion:
+    """convert_photo replaces a photo only once the original rebuilds from it."""
+
+    def _photo(self, tmp_path, name="IMG_1.jpg", data=b"\xff\xd8 jpeg " * 50):
+        p = tmp_path / name
+        p.write_bytes(data)
+        os.utime(p, (1_600_000_000, 1_600_000_000))
+        return p
+
+    def test_verified_conversion_replaces_the_original_and_keeps_its_date(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        out = convert_photo(str(src), tools=_FakeJxlTools())
+        jxl = tmp_path / "IMG_1.jxl"
+        assert out.status == "converted", out.message
+        assert out.new_path == str(jxl) and not src.exists() and jxl.exists()
+        assert int(jxl.stat().st_mtime) == 1_600_000_000
+        assert out.new_size == jxl.stat().st_size < out.original_size
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["IMG_1.jxl"]
+
+    def test_png_is_checked_pixel_for_pixel(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path, "shot.png", _png_bytes())
+        assert convert_photo(str(src), tools=_FakeJxlTools()).status == "converted"
+        assert (tmp_path / "shot.jxl").exists() and not src.exists()
+
+    def test_restore_mismatch_keeps_the_original_untouched(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        before = src.read_bytes()
+        out = convert_photo(str(src), tools=_FakeJxlTools(corrupt_restore=True))
+        assert out.status == "kept_original" and "match" in out.message
+        assert src.read_bytes() == before
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["IMG_1.jpg"]
+
+    def test_photo_jxl_cannot_hold_losslessly_is_kept_with_the_reason(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        out = convert_photo(str(src), tools=_FakeJxlTools(refuse="CMYK JPEG not supported"))
+        assert out.status == "kept_original" and "CMYK" in out.message
+        assert src.exists() and not (tmp_path / "IMG_1.jxl").exists()
+
+    def test_unreadable_photo_is_quarantined(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        out = convert_photo(str(src), tools=_FakeJxlTools(refuse="Getting pixel data failed",
+                                                          readable=False))
+        assert out.status == "quarantined" and src.exists()
+
+    def test_existing_jxl_of_the_same_name_is_never_overwritten(self, tmp_path):
+        from app.photos import convert_photo
+        src = self._photo(tmp_path)
+        (tmp_path / "IMG_1.jxl").write_bytes(b"someone else's")
+        out = convert_photo(str(src), tools=_FakeJxlTools())
+        assert out.status == "kept_original" and src.exists()
+        assert (tmp_path / "IMG_1.jxl").read_bytes() == b"someone else's"
+
+    def test_real_tools_rebuild_the_exact_jpeg(self, tmp_path):
+        """End to end with the real cjxl/djxl/ffmpeg, when installed."""
+        import shutil
+        import subprocess
+        from app.photos import JxlTools, convert_photo, find_jxl_tools
+        tools_dir = find_jxl_tools()
+        if not tools_dir or not shutil.which("ffmpeg"):
+            pytest.skip("libjxl or ffmpeg not installed")
+        for name in ("IMG_9.jpg", "shot.png"):
+            src = tmp_path / name
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=320x240", "-frames:v", "1", str(src)], check=True)
+            original = src.read_bytes()
+            out = convert_photo(str(src), tools=JxlTools(tools_dir))
+            assert out.status == "converted", out.message
+            assert not src.exists()
+            if name.endswith(".jpg"):
+                restored = tmp_path / "back.jpg"
+                subprocess.run([str(Path(tools_dir) / "djxl"), out.new_path, str(restored)],
+                               check=True, capture_output=True)
+                assert restored.read_bytes() == original
+        broken = tmp_path / "broken.jpg"
+        broken.write_bytes(b"not a jpeg")
+        out = convert_photo(str(broken), tools=JxlTools(tools_dir))
+        assert out.status == "quarantined", out.message
+
+
+class TestPhotoQueue:
+    """Photos of a library with "Optimize photos" on reach the queue and the worker."""
+
+    def _library(self, fresh_db, monkeypatch, tmp_path, optimize_photos=True):
+        import app.photos as ph
+        import app.scanner as sc_mod
+        import app.queue_maintenance as qm
+        for mod in (ph, sc_mod, qm):
+            monkeypatch.setattr(mod, 'db', fresh_db, raising=False)
+        pid = fresh_db.create_profile(name="P", codec="av1", encoder="svt_av1_10bit",
+                                      quality=30, audio_codec="passthrough")
+        rid = fresh_db.create_scan_root(str(tmp_path), pid, optimize_photos=optimize_photos)
+        return rid
+
+    def test_scan_queues_photos_only_when_the_library_opts_in(
+            self, fresh_db, monkeypatch, tmp_path, scanner):
+        (tmp_path / "IMG_1.jpg").write_bytes(b"j" * 1000)
+        (tmp_path / "shot.png").write_bytes(_png_bytes())
+        rid = self._library(fresh_db, monkeypatch, tmp_path)
+        scanner.scan_root(rid)
+        rows = {Path(i['file_path']).name: i for i in fresh_db.get_queue_items()}
+        assert set(rows) == {"IMG_1.jpg", "shot.png"}
+        assert all(r['media_kind'] == 'photo' and r['status'] == 'pending' for r in rows.values())
+        assert rows["IMG_1.jpg"]['file_size_bytes'] == 1000
+        assert rows["IMG_1.jpg"]['target_specs']['codec'] == 'jpegxl'
+        assert 0 < rows["IMG_1.jpg"]['estimated_savings_bytes'] < 1000
+
+        other = tmp_path / "off"
+        other.mkdir()
+        (other / "IMG_2.jpg").write_bytes(b"j")
+        off = fresh_db.create_scan_root(str(other), 1)
+        scanner.scan_root(off)
+        assert "IMG_2.jpg" not in {Path(i['file_path']).name for i in fresh_db.get_queue_items()}
+
+    def test_queue_check_picks_up_new_photos_and_leaves_photo_rows_alone(
+            self, fresh_db, monkeypatch, tmp_path, scanner):
+        from app.queue_maintenance import revalidate_queue
+        rid = self._library(fresh_db, monkeypatch, tmp_path)
+        (tmp_path / "IMG_1.jpg").write_bytes(b"j" * 100)
+        revalidate_queue(scanner)
+        assert [Path(i['file_path']).name for i in fresh_db.get_queue_items()] == ["IMG_1.jpg"]
+        (tmp_path / "IMG_1.jpg").write_bytes(b"j" * 50)    # changed size: no video re-probe
+        (tmp_path / "IMG_2.jxl").write_bytes(b"x")
+        done = fresh_db.add_to_queue(file_path=str(tmp_path / "IMG_2.jxl"), root_id=rid,
+                                     profile_id=1, status='completed', media_kind='photo')
+        monkeypatch.setattr(scanner, 'analyze_file', lambda p: pytest.fail("photos aren't probed as video"))
+        revalidate_queue(scanner)
+        items = {Path(i['file_path']).name: i for i in fresh_db.get_queue_items()}
+        assert items["IMG_1.jpg"]['status'] == 'pending'
+        assert items["IMG_2.jxl"]['status'] == 'completed'
+        assert fresh_db.get_queue_item(done)['status'] == 'completed'
+
+    def test_photo_job_converts_and_records_history(self, fresh_db, monkeypatch, tmp_path):
+        import app.photos as ph
+        rid = self._library(fresh_db, monkeypatch, tmp_path)
+        src = tmp_path / "IMG_1.jpg"
+        src.write_bytes(b"\xff\xd8" * 500)
+        qid = fresh_db.add_to_queue(file_path=str(src), root_id=rid, profile_id=1,
+                                    media_kind='photo', file_size_bytes=1000)
+        job = ph.PhotoJob(qid, fresh_db.get_profile(1), tools=_FakeJxlTools())
+        job.start()
+        item = fresh_db.get_queue_item(qid)
+        assert item['status'] == 'completed', item['error_message']
+        assert item['file_path'] == str(tmp_path / "IMG_1.jxl") and item['progress'] == 100.0
+        with fresh_db.get_read_connection() as conn:
+            row = conn.execute("SELECT codec, original_size_bytes, new_size_bytes "
+                               "FROM history").fetchone()
+        assert row[0] == 'jpegxl' and row[1] == 1000 and 0 < row[2] < 1000
+
+    def test_photo_job_outcomes_other_than_converted(self, fresh_db, monkeypatch, tmp_path):
+        import app.photos as ph
+        rid = self._library(fresh_db, monkeypatch, tmp_path)
+        cases = {"a.jpg": (_FakeJxlTools(refuse="CMYK"), 'kept_original'),
+                 "b.jpg": (_FakeJxlTools(refuse="bad", readable=False), 'quarantined')}
+        for name, (tools, status) in cases.items():
+            (tmp_path / name).write_bytes(b"\xff\xd8")
+            qid = fresh_db.add_to_queue(file_path=str(tmp_path / name), root_id=rid,
+                                        profile_id=1, media_kind='photo')
+            ph.PhotoJob(qid, fresh_db.get_profile(1), tools=tools).start()
+            item = fresh_db.get_queue_item(qid)
+            assert item['status'] == status and item['error_message']
+
+    def test_worker_hands_photo_rows_to_the_photo_job(self, monkeypatch):
+        import app.encoder_pool as pool
+        from app.photos import PhotoJob
+        assert pool._job_cls_for({'media_kind': 'photo'}) is PhotoJob
+        assert pool._job_cls_for({'media_kind': None}).__name__ == 'EncodingJob'
+
+    def test_photos_wait_while_the_jpeg_xl_tools_are_missing(self, fresh_db):
+        fresh_db.add_to_queue(file_path="a.jpg", profile_id=1, media_kind='photo')
+        assert fresh_db.get_next_pending_item(include_photos=False) is None
+        assert fresh_db.count_pending(include_photos=False) == 0
+        assert fresh_db.get_next_pending_item()['file_path'] == "a.jpg"
+
+    def test_jpeg_xl_tools_folder_setting_is_used_first(self, fresh_db, monkeypatch, tmp_path):
+        import app.photos as ph
+        monkeypatch.setattr(ph, 'db', fresh_db)
+        for t in ("cjxl", "djxl"):
+            (tmp_path / ph._exe(t)).write_bytes(b"")
+        fresh_db.set_setting(ph.TOOLS_SETTING, str(tmp_path))
+        assert ph.find_jxl_tools() == str(tmp_path)
+        fresh_db.set_setting(ph.TOOLS_SETTING, str(tmp_path / "nowhere"))
+        assert ph.find_jxl_tools() != str(tmp_path / "nowhere")
+
+    def test_switching_photos_off_drops_waiting_photo_rows(
+            self, fresh_db, monkeypatch, tmp_path, scanner):
+        from app.queue_maintenance import revalidate_queue
+        rid = TestPhotoQueue()._library(fresh_db, monkeypatch, tmp_path)
+        (tmp_path / "IMG_1.jpg").write_bytes(b"j")
+        (tmp_path / "IMG_2.jxl").write_bytes(b"j")
+        revalidate_queue(scanner)
+        fresh_db.add_to_queue(file_path=str(tmp_path / "IMG_2.jxl"), root_id=rid,
+                              profile_id=1, status='completed', media_kind='photo')
+        fresh_db.update_scan_root(rid, optimize_photos=False)
+        revalidate_queue(scanner)
+        assert [Path(i['file_path']).name for i in fresh_db.get_queue_items()] == ["IMG_2.jxl"]
+
+    def test_queue_can_show_only_photos_or_only_videos(self, fresh_db):
+        fresh_db.add_to_queue(file_path="a.jpg", profile_id=1, media_kind='photo')
+        fresh_db.add_to_queue(file_path="b.mkv", profile_id=1)
+        names = lambda kind: [i['file_path'] for i in
+                              fresh_db.get_queue_items_paginated(kind=kind)['items']]
+        assert names('photo') == ["a.jpg"]
+        assert names('video') == ["b.mkv"]
+        assert sorted(names(None)) == ["a.jpg", "b.mkv"]
+
+    def test_photos_count_toward_the_queue_eta_not_as_unknown(self, fresh_db, monkeypatch):
+        import app.api.queue_routes as qr
+        monkeypatch.setattr(qr, 'db', fresh_db)
+        for n in range(4):
+            fresh_db.add_to_queue(file_path=f"{n}.jpg", profile_id=1, media_kind='photo',
+                                  target_specs={'codec': 'jpegxl'})
+        eta, unknown = qr.compute_pending_eta({})
+        assert unknown == 0 and eta > 0
+        assert fresh_db.get_pending_without_duration() == []
+
+    def test_content_classifier_skips_photos(self, fresh_db, monkeypatch, tmp_path):
+        import app.content_classifier as cc
+        from app import queue_maintenance as qm
+        monkeypatch.setattr(qm, 'db', fresh_db)
+        monkeypatch.setattr(cc, 'enabled', lambda: True)
+        (tmp_path / "a.jpg").write_bytes(b"j")
+        fresh_db.add_to_queue(file_path=str(tmp_path / "a.jpg"), profile_id=1, media_kind='photo')
+        monkeypatch.setattr(cc, 'classify', lambda paths, timeout=1800: pytest.fail(f"classified {paths}"))
+        assert qm.classify_pending() == 0

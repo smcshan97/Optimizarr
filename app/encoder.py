@@ -41,6 +41,12 @@ def min_savings_percent() -> float:
 # this library peak around 1.8x (lean H.264 at the profile's quality).
 CONVERSION_SANITY_RATIO = 3.0
 
+# A conversion past CONVERSION_SANITY_RATIO is still a working encode when
+# the quality search predicted it within the ratio and it landed within this
+# multiple of the prediction. Measured on 71 encodes here predicted at 1.5x
+# or more: final/predicted median 0.99, 90th percentile 1.29, worst 1.57.
+PREDICTION_MISS_RATIO = 1.6
+
 
 # Finished quality searches needed before their median replaces the
 # profile's own quality as the next search's starting point.
@@ -127,7 +133,10 @@ class EncodingJob:
         # an upscale genuinely ran — a failed upscale that fell back to a
         # plain encode must not teach that the work was free.
         self._upscale_work_mpf = 0.0
-        
+        # Speed metrics for history (see _speed_metrics)
+        self._tq_search_seconds = None
+        self._concurrent_jobs = None
+
         # Resource limits — temperature-first defaults
         self.resource_limits = resource_limits or {
             'enable_throttling': True,
@@ -665,6 +674,43 @@ class EncodingJob:
             "the queued specs were stale)", Path(input_path).name, height, target)
         return True
 
+    def _note_concurrency(self):
+        """Remember the most video jobs seen running alongside this one:
+        parallel encodes share the CPU/GPU and each runs slower."""
+        try:
+            from app.encoder_pool import _is_photo_job
+            running = sum(1 for j in encoder_pool.active_jobs if not _is_photo_job(j))
+        except Exception:
+            return
+        self._concurrent_jobs = max(getattr(self, '_concurrent_jobs', None) or 0,
+                                    running) or None
+
+    def _speed_metrics(self, specs: dict) -> dict:
+        """What drove this encode's speed, for history (migration 15)."""
+        from app.scanner import profile_speed_fingerprint
+
+        def _num(key, cast):
+            try:
+                value = cast(specs.get(key) or 0)
+            except (TypeError, ValueError):
+                return None
+            return value if value > 0 else None
+
+        bit_rate = _num('bit_rate', float)
+        if getattr(self, '_hb_started_monotonic', None) is not None:
+            self._note_concurrency()   # jobs that started mid-encode count too
+        return {
+            'src_width': _num('width', int),
+            'src_height': _num('height', int),
+            'src_fps': _num('framerate', float),
+            'src_codec': specs.get('codec') or None,
+            'src_bit_depth': _num('bit_depth', int),
+            'src_bitrate_kbps': bit_rate / 1000 if bit_rate else None,
+            'concurrent_jobs': getattr(self, '_concurrent_jobs', None),
+            'tq_search_seconds': getattr(self, '_tq_search_seconds', None),
+            'profile_fingerprint': profile_speed_fingerprint(self.profile),
+        }
+
     def _run_target_quality(self) -> Optional[str]:
         """Pick this file's encoder quality from the profile's VMAF target.
 
@@ -720,8 +766,12 @@ class EncodingJob:
             progress=lambda pct: db.update_queue_item(self.queue_item_id,
                                                       phase_progress=round(pct, 1)),
             # Must convert anyway (doesn't meet the profile)? Same target as
-            # every other file, whatever the size.
-            convert=bool(self._unmet))
+            # every other file, whatever the size — up to the sanity ratio,
+            # past which the finished encode would be thrown away. (The
+            # samples are video only, so this is a little stricter than the
+            # whole-file check.)
+            convert=bool(self._unmet),
+            max_ratio=CONVERSION_SANITY_RATIO if self._unmet else None)
         if self._manually_stopped:
             return None
         if not result:
@@ -730,8 +780,18 @@ class EncodingJob:
             return None
         self._tq_quality = int(result['quality'])
         db.update_queue_item(self.queue_item_id, tq_quality=self._tq_quality,
-                             tq_vmaf=result['vmaf'], tq_xpsnr=result.get('xpsnr'))
-        if not result['met_target']:
+                             tq_vmaf=result['vmaf'], tq_xpsnr=result.get('xpsnr'),
+                             tq_size_ratio=result.get('size_ratio'))
+        if result.get('size_capped'):
+            how = f", capped at {CONVERSION_SANITY_RATIO:g}x the source's size"
+            self._note(f"Quality capped by size — VMAF {result['vmaf'] or 0:.1f} instead of "
+                       f"{target:g}; reaching it would make the file over "
+                       f"{CONVERSION_SANITY_RATIO:g}x its size")
+        elif result.get('plateau'):
+            how = ", source's quality ceiling"
+            self._note(f"VMAF {result['vmaf'] or 0:.1f} instead of {target:g} — the "
+                       f"source's own quality is the limit; better settings only grew the file")
+        elif not result['met_target']:
             how = ", best reachable"
         else:
             how = ""
@@ -1130,8 +1190,14 @@ class EncodingJob:
 
         # ── Target quality: choose --quality from a VMAF goal (plain encodes) ─
         if not self._preprocessed and float(self.profile.get('target_vmaf') or 0) > 0:
+            searched = not self.queue_item.get('tq_quality')
+            tq_started = time.monotonic()
             if self._run_target_quality() == 'skip':
                 return False
+            if searched:
+                # Runs before the encode clock starts: learned separately so
+                # Fastest First can add it to items that still need a search.
+                self._tq_search_seconds = round(time.monotonic() - tq_started, 1)
 
         # ── Build HandBrake command (encode_input may be stereo/upscaled) ────
         cmd = self.build_command(input_override=encode_input,
@@ -1140,6 +1206,7 @@ class EncodingJob:
 
         try:
             self._hb_started_monotonic = time.monotonic()
+            self._note_concurrency()
             db.update_queue_item(self.queue_item_id, phase='encode',
                                  phase_progress=0.0, phase_eta_seconds=0,
                                  eta_seconds=0)
@@ -1484,10 +1551,20 @@ class EncodingJob:
         if not self._preprocessed and original_size > 0:
             change = (new_size - original_size) / original_size * 100
             if self._unmet:
-                rejected = new_size > original_size * CONVERSION_SANITY_RATIO
+                ratio = new_size / original_size
+                predicted = (db.get_queue_item(self.queue_item_id) or {}).get('tq_size_ratio')
+                # The samples predict size from 30 s of video, so a file the
+                # search placed under the ratio can land a little over it.
+                # That matches the prediction — only a result far past it
+                # (or past the ratio with no prediction) is a broken encode.
+                foreseen = (predicted is not None and predicted <= CONVERSION_SANITY_RATIO
+                            and ratio <= predicted * PREDICTION_MISS_RATIO)
+                rejected = ratio > CONVERSION_SANITY_RATIO and not foreseen
                 rule = (f"doesn't meet the profile ({'; '.join(self._unmet)}), but more "
-                        f"than {CONVERSION_SANITY_RATIO:g}x its size means the encode "
-                        f"went wrong")
+                        f"than {CONVERSION_SANITY_RATIO:g}x its size"
+                        + (f" and {ratio / predicted:.1f}x what the quality search predicted"
+                           if predicted else "")
+                        + " means the encode went wrong")
             else:
                 min_pct = min_savings_percent()
                 rejected = savings < original_size * (min_pct / 100.0)
@@ -1500,11 +1577,16 @@ class EncodingJob:
                 msg = (f"Kept original — re-encode was {change:+.1f}% "
                        f"({new_size / 1024**2:.0f} MB vs {original_size / 1024**2:.0f} MB); "
                        f"source {rule}")
+                # Judged just now under the current policy: without the stamp
+                # the conformance sweep re-queued it at once, and the cached
+                # quality made the same encode with the same result.
+                from app.queue_maintenance import conformance_stamp
                 db.update_queue_item(
                     self.queue_item_id, status='kept_original', progress=100.0,
                     phase=None, phase_progress=0.0, phase_eta_seconds=0,
                     eta_seconds=0, current_fps=0, error_message=msg,
                     notice=self._notice_text(),
+                    conformance_checked=conformance_stamp(self.profile),
                     completed_at=utc_now().strftime('%Y-%m-%d %H:%M:%S'))
                 optimizarr_logger.app_logger.info("%s: %s", input_path.name, msg)
                 from app.devlog import devlog
@@ -1636,6 +1718,7 @@ class EncodingJob:
                 duration_seconds=video_duration,
                 preprocessed=self._preprocessed,
                 pre_work_mpf=self._upscale_work_mpf,
+                **self._speed_metrics(specs),
             )
 
             devlog('enc_done', id=self.queue_item_id, f=final_path.name,

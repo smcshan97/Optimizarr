@@ -45,10 +45,12 @@ def _groups(names: Iterable[str], video_exts: set) -> Dict[str, Tuple[List[str],
     stems that have companions. Each companion goes to the longest stem it
     matches, so Movie.Part2.funscript belongs to Movie.Part2.mp4, and a
     video is never another video's companion."""
+    from app.photos import live_photo_clips
     names = list(names)
+    clips = live_photo_clips(names)       # Live Photo clips aren't videos here
     videos: Dict[str, List[str]] = {}
     for n in names:
-        if Path(n).suffix.lower() in video_exts:
+        if Path(n).suffix.lower() in video_exts and n.lower() not in clips:
             videos.setdefault(Path(n).stem, []).append(n)
     stems = sorted(videos, key=len, reverse=True)
     companions: Dict[str, List[str]] = {s: [] for s in stems}

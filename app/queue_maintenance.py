@@ -23,6 +23,9 @@ plan). After every encode, and on a timer (queue_check_interval_minutes):
     since they were chosen under the old rule;
   * pending rows are tagged 2D / 3D / live action by the content
     classifier (a few per pass, in queue order) when it's installed;
+  * photos of libraries with "Optimize photos" on are queued, and waiting
+    ones are dropped once it's switched off; photo rows skip the video-only
+    steps above (re-probe, profile targets, conformance);
   * a remembered "Prioritize by" choice is re-applied, so a smart sort
     (fastest/slowest first) stays right as new items arrive and the speed
     estimates it's built on keep learning.
@@ -63,7 +66,10 @@ MAX_FINISHED_CHECKS_PER_PASS = 25
 # Bumped when the rule for keeping a conversion changes, so finished files
 # that were kept as the original under the old rule get one more pass.
 # 2: conversions may grow (uniform library) instead of a 10% cap.
-CONFORMANCE_POLICY = 2
+# 3: past 3x the source, a conversion is size-capped instead of kept as the
+#    original; the quality search stops at a plateau (ADR-0002).
+# 4: past 3x is kept when the quality search predicted it (ADR-0002).
+CONFORMANCE_POLICY = 4
 
 # Setting recording the CONFORMANCE_POLICY that cached quality searches on
 # waiting rows were made under.
@@ -81,6 +87,10 @@ _PLAN_KEYS = ("enabled", "upscaler_key", "model", "factor", "source_height",
 _WAITING = ("pending", "failed", "permission_error", "quarantined")
 
 _lock = threading.Lock()
+
+
+def _is_photo(item: Dict) -> bool:
+    return item.get("media_kind") == "photo"
 
 
 def _as_dict(raw) -> Dict:
@@ -239,6 +249,16 @@ def recheck_quarantined_item(item: Dict) -> str:
     Returns 'pending' (a valid video now — re-queued), 'removed' (file gone —
     row deleted) or 'quarantined' (still broken).
     """
+    if _is_photo(item):
+        from app.photos import JxlTools
+        if not os.path.exists(item["file_path"]):
+            db.delete_queue_item(item["id"])
+            return "removed"
+        if JxlTools.readable(item["file_path"]):
+            db.update_queue_item(item["id"], status="pending", error_message=None,
+                                 retry_count=0, retry_after=None)
+            return "pending"
+        return "quarantined"
     from app.encoder import preflight_source_check
     from app.scanner import scanner
     problem = preflight_source_check(item["file_path"])
@@ -271,6 +291,14 @@ def _current_file(path: str) -> Optional[str]:
     return None
 
 
+def conformance_stamp(profile: Dict) -> str:
+    """What a finished row's conformance_checked holds once it has been
+    judged against ``profile`` under the current policy."""
+    from app.scanner import profile_targets
+    return json.dumps({**profile_targets(profile), "policy": CONFORMANCE_POLICY},
+                      sort_keys=True)
+
+
 def recheck_finished(scanner, cache: Dict, budget: int = MAX_FINISHED_CHECKS_PER_PASS) -> int:
     """Re-queue finished files that don't meet their profile now.
 
@@ -283,13 +311,13 @@ def recheck_finished(scanner, cache: Dict, budget: int = MAX_FINISHED_CHECKS_PER
     for item in db.get_queue_items():
         if budget <= 0:
             break
-        if item.get("status") not in _FINISHED:
+        if item.get("status") not in _FINISHED or _is_photo(item):
             continue
         profile, _ = _settings_for(item, cache)
         if not profile:
             continue
         targets = profile_targets(profile)
-        stamp = json.dumps({**targets, "policy": CONFORMANCE_POLICY}, sort_keys=True)
+        stamp = conformance_stamp(profile)
         if item.get("conformance_checked") == stamp:
             continue
         path = _current_file(item.get("file_path") or "")
@@ -311,6 +339,9 @@ def recheck_finished(scanner, cache: Dict, budget: int = MAX_FINISHED_CHECKS_PER
             file_size_bytes=size, duration_seconds=specs.get("duration", 0),
             upscale_plan=plan, error_message=None, retry_count=0,
             retry_after=None, completed_at=None, phase=None, phase_progress=0.0,
+            # A rule or profile change brought it back, so a search made
+            # under the old one isn't reused.
+            tq_quality=None, tq_vmaf=None, tq_xpsnr=None, tq_size_ratio=None,
             estimated_savings_bytes=scanner._estimate_savings(
                 size, specs.get("codec", "unknown"), targets.get("codec", "unknown"),
                 current_specs=specs, profile=profile, upscale_plan=plan,
@@ -336,7 +367,8 @@ def reset_stale_quality_searches() -> int:
     cleared = 0
     for item in db.get_queue_items():
         if item.get("status") in _WAITING and item.get("tq_quality") is not None:
-            db.update_queue_item(item["id"], tq_quality=None, tq_vmaf=None, tq_xpsnr=None)
+            db.update_queue_item(item["id"], tq_quality=None, tq_vmaf=None, tq_xpsnr=None,
+                                 tq_size_ratio=None)
             cleared += 1
     db.set_setting(TQ_POLICY_SETTING, str(CONFORMANCE_POLICY))
     if cleared:
@@ -352,6 +384,8 @@ def classify_pending(budget: int = CLASSIFY_PER_PASS) -> int:
         return 0
     todo = []
     for item in db.get_queue_items(status="pending"):
+        if _is_photo(item):
+            continue                      # 2D/3D/live action is a video question
         rec = _as_dict(item.get("content_probs"))
         if rec.get("source") == "user" or rec.get("version") == cc.MODEL_VERSION:
             continue
@@ -380,7 +414,8 @@ def revalidate_queue(scanner=None) -> Dict[str, int]:
     counts = {k: 0 for k in ("removed_missing", "duplicates_removed", "updated",
                              "removed_optimized", "plans_synced", "targets_synced",
                              "unquarantined", "requeued_nonconforming", "classified",
-                             "searches_reset", "failed")}
+                             "searches_reset", "photos_queued", "photos_unqueued",
+                             "failed")}
     budget = [MAX_REPROBES_PER_PASS]
     cache: Dict = {}
     try:
@@ -437,6 +472,14 @@ def revalidate_queue(scanner=None) -> Dict[str, int]:
                         counts["unquarantined"] += 1
                         optimizarr_logger.app_logger.info(
                             "Queue check: %s is readable now — back to pending", name)
+            elif status == "pending" and _is_photo(item):
+                _settings_for(item, cache)
+                root = cache["roots"].get(item.get("root_id")) or {}
+                if not root.get("optimize_photos"):
+                    db.delete_queue_item(item["id"])
+                    counts["photos_unqueued"] += 1
+                elif st.st_size != (item.get("file_size_bytes") or 0):
+                    db.update_queue_item(item["id"], file_size_bytes=st.st_size)
             elif status == "pending":
                 outcome = _refresh_pending(item, st.st_size, scanner, cache, budget)
                 if outcome in counts:
@@ -445,6 +488,11 @@ def revalidate_queue(scanner=None) -> Dict[str, int]:
             optimizarr_logger.app_logger.warning(
                 "Queue check: couldn't refresh %s: %s", name, e)
             counts["failed"] += 1
+    try:
+        from app.photos import queue_photos
+        counts["photos_queued"] = sum(queue_photos(r) for r in db.get_scan_roots(enabled_only=True))
+    except Exception as e:
+        optimizarr_logger.app_logger.warning("Queue check: photo pickup failed: %s", e)
     try:
         counts["requeued_nonconforming"] = recheck_finished(scanner, cache)
     except Exception as e:

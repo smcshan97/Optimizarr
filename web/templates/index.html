@@ -205,6 +205,14 @@
                             <option value="kept_original">↩️ Kept Original</option>
                         </select>
                     </div>
+                    <div>
+                        <select id="queueKindFilter" onchange="filterQueue()"
+                            class="form-select" style="width:auto">
+                            <option value="">Photos &amp; Videos</option>
+                            <option value="video">🎬 Videos</option>
+                            <option value="photo">🖼️ Photos</option>
+                        </select>
+                    </div>
                     <!-- Sort & Prioritize -->
                     <div class="flex items-center gap-2">
                         <span style="font-size:13px;color:var(--text-muted);white-space:nowrap">Prioritize by:</span>
@@ -467,7 +475,7 @@
                 </div>
 
                 <p style="margin-top:12px;font-size:13px;color:var(--text-muted)">
-                    Files that DON'T meet their profile (wrong codec, or over its resolution/framerate/bitrate limits) are always converted at the profile's quality, and the result is kept even if it's bigger — the aim is one codec and one quality level across the library, not the smallest files. Use the profile's bitrate limit to bound their size. They also skip the "already efficient" check below.
+                    Files that DON'T meet their profile (wrong codec, or over its resolution/framerate/bitrate limits) are always converted at the profile's quality, and the result is kept even if it's bigger — the aim is one codec and one quality level across the library, not the smallest files. If reaching the target VMAF would make one more than 3× its source, it gets the best quality the quality search predicts will stay within 3× instead (a file that lands a little past 3× in line with that prediction is kept). Use the profile's bitrate limit to bound their size. They also skip the "already efficient" check below.
                 </p>
 
                 <!-- Skip already-efficient sources -->
@@ -492,6 +500,19 @@
                             class="w-20 bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-white text-center" style="font-size:14px">
                         <span style="font-size:13px;color:var(--text-muted)">How often the queue is checked in the background: deleted files and duplicates removed, changed files re-probed, quarantined files re-tried, queued items kept in step with profile/upscale settings. It also runs after every encode. 0 = only after encodes.</span>
                     </div>
+                </div>
+
+                <!-- JPEG XL tools for photo libraries -->
+                <div style="margin-top:20px">
+                    <label style="font-size:14px;font-weight:500;color:var(--text-heading);display:block;margin-bottom:6px">
+                        JPEG XL Tools Folder (photos)
+                    </label>
+                    <div style="display:flex;align-items:center;gap:8px">
+                        <input type="text" id="photoToolsPath" placeholder="Found automatically"
+                            class="bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-white" style="font-size:14px;width:28rem">
+                    </div>
+                    <p id="photoToolsStatus" style="margin-top:6px;font-size:13px;color:var(--text-muted)"></p>
+                    <p style="margin-top:4px;font-size:13px;color:var(--text-muted)">Libraries with "Optimize photos" on convert their JPEG and PNG photos to lossless JPEG XL with libjxl (<code>winget install libjxl.libjxl</code>). Leave this empty and Optimizarr finds it on its own; set it only if cjxl and djxl live somewhere else. Without the tools, photos wait in the queue.</p>
                 </div>
 
                 <!-- Preset Buttons -->
@@ -1332,6 +1353,16 @@
                             <div>
                                 <span class="text-sm">Organize companion files</span>
                                 <p class="text-xs text-gray-400" id="scanRootOrganizeHint">On each scan, a loose video with files of the same name (funscripts, subtitles, artwork) is moved with them into a folder named after the video. Nothing is overwritten.</p>
+                            </div>
+                        </label>
+                    </div>
+
+                    <div>
+                        <label class="flex items-center gap-2">
+                            <input type="checkbox" id="scanRootOptimizePhotos" class="mr-1">
+                            <div>
+                                <span class="text-sm">Optimize photos</span>
+                                <p class="text-xs text-gray-400">JPEG and PNG photos in this folder are converted to lossless JPEG XL (.jxl): about 20% smaller for JPEGs and 40% for PNGs, with no quality lost. Each photo is replaced only after the original is proven to rebuild from the new file. HEIC, GIF, Photoshop files, video artwork (posters, fanart) and Live Photo clips are left alone. Leave this off if the app you view these photos in can't open .jxl files.</p>
                             </div>
                         </label>
                     </div>

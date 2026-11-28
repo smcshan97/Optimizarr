@@ -59,7 +59,10 @@ def create_scan_root(
             stereo_convergence=scan_root.stereo_convergence,
             stereo_depth_model=scan_root.stereo_depth_model,
             organize_companions=scan_root.organize_companions,
+            optimize_photos=scan_root.optimize_photos,
         )
+        if scan_root.optimize_photos:
+            _queue_photos_soon(root_id)
         roots = db.get_scan_roots()
         created_root = next((r for r in roots if r['id'] == root_id), None)
         return created_root
@@ -68,6 +71,15 @@ def create_scan_root(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Failed to create scan root: {str(e)}"
         )
+
+
+def _queue_photos_soon(root_id: int):
+    """Queue a library's photos right after "Optimize photos" is switched on,
+    in the background (a big folder takes a few seconds to walk)."""
+    import threading
+    from app.photos import queue_photos
+    threading.Thread(target=lambda: queue_photos(db.get_scan_root(root_id)),
+                     daemon=True, name="queue-photos").start()
 
 
 @router.delete("/scan-roots/{root_id}", response_model=MessageResponse)
@@ -141,7 +153,10 @@ def update_scan_root(
         stereo_convergence=root_data.stereo_convergence,
         stereo_depth_model=root_data.stereo_depth_model,
         organize_companions=root_data.organize_companions,
+        optimize_photos=root_data.optimize_photos,
     )
+    if root_data.optimize_photos and not existing.get('optimize_photos'):
+        _queue_photos_soon(root_id)
     
     if success:
         return MessageResponse(message="Scan root updated successfully")
