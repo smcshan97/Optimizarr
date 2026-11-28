@@ -133,7 +133,10 @@ class EncodingJob:
         # an upscale genuinely ran — a failed upscale that fell back to a
         # plain encode must not teach that the work was free.
         self._upscale_work_mpf = 0.0
-        
+        # Speed metrics for history (see _speed_metrics)
+        self._tq_search_seconds = None
+        self._concurrent_jobs = None
+
         # Resource limits — temperature-first defaults
         self.resource_limits = resource_limits or {
             'enable_throttling': True,
@@ -671,6 +674,43 @@ class EncodingJob:
             "the queued specs were stale)", Path(input_path).name, height, target)
         return True
 
+    def _note_concurrency(self):
+        """Remember the most video jobs seen running alongside this one:
+        parallel encodes share the CPU/GPU and each runs slower."""
+        try:
+            from app.encoder_pool import _is_photo_job
+            running = sum(1 for j in encoder_pool.active_jobs if not _is_photo_job(j))
+        except Exception:
+            return
+        self._concurrent_jobs = max(getattr(self, '_concurrent_jobs', None) or 0,
+                                    running) or None
+
+    def _speed_metrics(self, specs: dict) -> dict:
+        """What drove this encode's speed, for history (migration 15)."""
+        from app.scanner import profile_speed_fingerprint
+
+        def _num(key, cast):
+            try:
+                value = cast(specs.get(key) or 0)
+            except (TypeError, ValueError):
+                return None
+            return value if value > 0 else None
+
+        bit_rate = _num('bit_rate', float)
+        if getattr(self, '_hb_started_monotonic', None) is not None:
+            self._note_concurrency()   # jobs that started mid-encode count too
+        return {
+            'src_width': _num('width', int),
+            'src_height': _num('height', int),
+            'src_fps': _num('framerate', float),
+            'src_codec': specs.get('codec') or None,
+            'src_bit_depth': _num('bit_depth', int),
+            'src_bitrate_kbps': bit_rate / 1000 if bit_rate else None,
+            'concurrent_jobs': getattr(self, '_concurrent_jobs', None),
+            'tq_search_seconds': getattr(self, '_tq_search_seconds', None),
+            'profile_fingerprint': profile_speed_fingerprint(self.profile),
+        }
+
     def _run_target_quality(self) -> Optional[str]:
         """Pick this file's encoder quality from the profile's VMAF target.
 
@@ -1150,8 +1190,14 @@ class EncodingJob:
 
         # ── Target quality: choose --quality from a VMAF goal (plain encodes) ─
         if not self._preprocessed and float(self.profile.get('target_vmaf') or 0) > 0:
+            searched = not self.queue_item.get('tq_quality')
+            tq_started = time.monotonic()
             if self._run_target_quality() == 'skip':
                 return False
+            if searched:
+                # Runs before the encode clock starts: learned separately so
+                # Fastest First can add it to items that still need a search.
+                self._tq_search_seconds = round(time.monotonic() - tq_started, 1)
 
         # ── Build HandBrake command (encode_input may be stereo/upscaled) ────
         cmd = self.build_command(input_override=encode_input,
@@ -1160,6 +1206,7 @@ class EncodingJob:
 
         try:
             self._hb_started_monotonic = time.monotonic()
+            self._note_concurrency()
             db.update_queue_item(self.queue_item_id, phase='encode',
                                  phase_progress=0.0, phase_eta_seconds=0,
                                  eta_seconds=0)
@@ -1671,6 +1718,7 @@ class EncodingJob:
                 duration_seconds=video_duration,
                 preprocessed=self._preprocessed,
                 pre_work_mpf=self._upscale_work_mpf,
+                **self._speed_metrics(specs),
             )
 
             devlog('enc_done', id=self.queue_item_id, f=final_path.name,

@@ -614,24 +614,97 @@ class TestEncodeSpeedEstimation:
         plain-encode group."""
         fresh_db.add_history(file_path="/x/plain.mkv", encoding_time_seconds=7200,
                              duration_seconds=3600, codec='av1')
-        # 10-min video whose upscale+encode took ~42h → ratio 250
-        fresh_db.add_history(file_path="/x/up.mkv", encoding_time_seconds=150000,
+        # 10-min video whose upscale+encode took 5h → ratio 30
+        fresh_db.add_history(file_path="/x/up.mkv", encoding_time_seconds=18000,
                              duration_seconds=600, codec='av1', preprocessed=True)
         stats = fresh_db.get_encode_speed_stats()
         assert abs(stats['by_codec']['av1'] - 2.0) < 1e-9
         assert stats['samples'] == 1
-        assert abs(stats['preprocessed'] - 250.0) < 1e-9
+        assert abs(stats['preprocessed'] - 30.0) < 1e-9
         assert stats['preprocessed_samples'] == 1
 
         from app.scanner import estimate_encode_seconds
         # Preprocessed item uses the preprocessed ratio…
-        assert estimate_encode_seconds(600, 'av1', stats, preprocessed=True) == 150000
+        assert estimate_encode_seconds(600, 'av1', stats, preprocessed=True) == 18000
         # …plain item uses the codec ratio
         assert estimate_encode_seconds(600, 'av1', stats) == 1200
 
+    def test_speed_stats_preprocessed_ignores_wall_clock_rows(self, fresh_db):
+        """Legacy upscale rows timed by wall clock (a 34s clip "taking" 46h,
+        a 700s one 35 days) are not speed measurements. Left in, their median
+        priced a 3-minute upscale at ~105h and sank every upscale to the end
+        of Fastest First, where none ever ran to correct it. Real history."""
+        legacy = [(182502, 1574.8), (329778, 114.4), (166278, 34.2),
+                  (3042104, 700.2), (999428, 377.0), (50192, 140.0)]
+        for i, (secs, dur) in enumerate(legacy):
+            fresh_db.add_history(file_path=f"/x/old{i}.mkv", encoding_time_seconds=secs,
+                                 duration_seconds=dur, codec='av1', preprocessed=True)
+        # The one upscale timed by the monotonic, pause-aware clock: 4.1×
+        fresh_db.add_history(file_path="/x/new.mkv", encoding_time_seconds=6536,
+                             duration_seconds=1601.0, codec='av1', preprocessed=True)
+        stats = fresh_db.get_encode_speed_stats()
+        assert stats['preprocessed_samples'] == 1
+        assert abs(stats['preprocessed'] - 6536 / 1601.0) < 1e-9
+
+    def test_speed_stats_follow_recent_encodes(self, fresh_db):
+        """Speed is learned from the most recent encodes, so a faster preset
+        or new hardware shows up within a day, not after months of history
+        are outvoted (real library: 2.2× in Oct → 0.82× in Nov)."""
+        fresh_db.create_profile(name="AV1", codec='av1', encoder='svt_av1',
+                                quality=28, audio_codec='aac')
+        for i in range(120):     # months at 2.0×…
+            fresh_db.add_history(file_path=f"/x/old{i}.mkv", profile_name="AV1",
+                                 encoding_time_seconds=2400, duration_seconds=1200, codec='av1')
+        for i in range(60):      # …then the machine got faster: 0.5×
+            fresh_db.add_history(file_path=f"/x/new{i}.mkv", profile_name="AV1",
+                                 encoding_time_seconds=600, duration_seconds=1200, codec='av1')
+        stats = fresh_db.get_encode_speed_stats()
+        assert abs(stats['by_codec']['av1'] - 0.5) < 1e-9
+        assert abs(list(stats['by_profile'].values())[0] - 0.5) < 1e-9
+        assert abs(stats['overall'] - 0.5) < 1e-9
+        assert stats['samples'] == 180
+
+    def test_finished_encode_records_speed_metrics(self, fresh_db, monkeypatch, tmp_path):
+        """Each finished encode stores what drives its speed — source size,
+        framerate, codec, bit depth, bitrate, parallel jobs, quality-search
+        time and the profile's settings — so the estimator can learn them."""
+        import app.encoder as enc
+        monkeypatch.setattr(enc, 'db', fresh_db)
+        src = tmp_path / "ep.mkv"
+        src.write_bytes(b"o" * 1000)
+        (tmp_path / "ep_optimized.mkv").write_bytes(b"e" * 600)
+        job, _ = TestDestinationCollision._job(None, enc, fresh_db, src)
+        job.queue_item['current_specs'] = {
+            'width': 1920, 'height': 1080, 'framerate': 23.976, 'codec': 'hevc',
+            'bit_depth': 10, 'bit_rate': 8_000_000, 'duration': 1200}
+        job._tq_search_seconds = 95.0
+        job._concurrent_jobs = 2
+        job._finalize_encoding()
+
+        row = fresh_db.get_stats_dashboard()['recent'][0]
+        assert (row['src_width'], row['src_height']) == (1920, 1080)
+        assert row['src_fps'] == 23.976
+        assert row['src_codec'] == 'hevc'
+        assert row['src_bit_depth'] == 10
+        assert row['src_bitrate_kbps'] == 8000
+        assert row['concurrent_jobs'] == 2
+        assert row['tq_search_seconds'] == 95.0
+        from app.scanner import profile_speed_fingerprint
+        assert row['profile_fingerprint'] == profile_speed_fingerprint(job.profile)
+
+    def test_profile_fingerprint_tracks_speed_settings_only(self):
+        """Editing the preset or quality changes the fingerprint (old speeds
+        stop counting); renaming or toggling the default does not."""
+        from app.scanner import profile_speed_fingerprint as fp
+        base = {'name': 'A', 'encoder': 'svt_av1', 'preset': '6', 'quality': 30,
+                'is_default': 1, 'audio_codec': 'aac'}
+        assert fp(base) == fp(dict(base, name='Renamed', is_default=0))
+        assert fp(base) != fp(dict(base, preset='4'))
+        assert fp(base) != fp(dict(base, quality=24))
+
     def test_speed_stats_ratio_clamp(self, fresh_db):
-        """A plain-group median beyond sanity bounds is clamped (only the
-        preprocessed group may legitimately exceed 100×)."""
+        """A plain-group median beyond sanity bounds is clamped (preprocessed
+        rows past 100× are dropped instead — see the wall-clock test)."""
         fresh_db.add_history(file_path="/x/bad.mkv", encoding_time_seconds=1000000,
                              duration_seconds=100, codec='av1')  # ratio 10000
         stats = fresh_db.get_encode_speed_stats()
@@ -677,6 +750,56 @@ class TestQueueEta:
         assert groups['h265']['unknown_count'] == 1
         assert groups['av1']['total_duration'] == 900
         assert groups['av1']['unknown_count'] == 0
+
+    def test_pending_eta_uses_profile_speed(self, fresh_db, monkeypatch):
+        """The queue-total ETA prices each item at its own profile's speed,
+        matching the per-row ETAs and the Fastest First order."""
+        from app.api import queue_routes
+        monkeypatch.setattr(queue_routes, 'db', fresh_db)
+        fast = fresh_db.create_profile(name="Fast AV1", codec='av1', encoder='svt_av1',
+                                       quality=30, audio_codec='aac')
+        slow = fresh_db.create_profile(name="Slow AV1", codec='av1', encoder='svt_av1',
+                                       quality=24, audio_codec='aac')
+        for i in range(5):
+            fresh_db.add_history(file_path=f"/x/f{i}.mkv", profile_name="Fast AV1",
+                                 encoding_time_seconds=360, duration_seconds=1200, codec='av1')
+            fresh_db.add_history(file_path=f"/x/s{i}.mkv", profile_name="Slow AV1",
+                                 encoding_time_seconds=2400, duration_seconds=1200, codec='av1')
+        fresh_db.add_to_queue(file_path="/x/a.mkv", profile_id=fast,
+                              duration_seconds=1800, target_specs={'codec': 'av1'})
+        fresh_db.add_to_queue(file_path="/x/b.mkv", profile_id=slow,
+                              duration_seconds=1200, target_specs={'codec': 'av1'})
+        eta, unknown = queue_routes.compute_pending_eta()
+        assert eta == 1800 * 0.3 + 1200 * 2.0
+        assert unknown == 0
+
+    def test_pending_eta_matches_item_estimates(self, fresh_db, monkeypatch):
+        """The header's queue total is the sum of the per-row estimates,
+        including per-pixel speed and a pending quality search."""
+        from app.api import queue_routes
+        from app.scanner import estimate_item_seconds, profile_speed_fingerprint
+        monkeypatch.setattr(queue_routes, 'db', fresh_db)
+        pid = fresh_db.create_profile(name="TQ", codec='av1', encoder='svt_av1',
+                                      quality=28, audio_codec='aac', target_vmaf=93)
+        fp = profile_speed_fingerprint(fresh_db.get_profile(pid))
+        for i in range(5):
+            fresh_db.add_history(file_path=f"/x/t{i}.mkv", profile_name="TQ", codec='av1',
+                                 encoding_time_seconds=600, duration_seconds=1200,
+                                 src_width=1920, src_height=1080, src_fps=24.0,
+                                 tq_search_seconds=120.0, profile_fingerprint=fp)
+        fresh_db.add_to_queue(file_path="/x/sd.mkv", profile_id=pid, duration_seconds=1800,
+                              target_specs={'codec': 'av1'},
+                              current_specs={'width': 640, 'height': 480, 'duration': 1800})
+        fresh_db.add_to_queue(file_path="/x/uhd.mkv", profile_id=pid, duration_seconds=600,
+                              target_specs={'codec': 'av1'},
+                              current_specs={'width': 3840, 'height': 2160,
+                                             'framerate': 60, 'duration': 600})
+        stats = fresh_db.get_encode_speed_stats()
+        expected = sum(estimate_item_seconds(i, stats)
+                       for i in fresh_db.get_queue_items(status='pending'))
+        eta, unknown = queue_routes.compute_pending_eta(stats)
+        assert eta == round(expected)
+        assert unknown == 0
 
     def test_attach_eta_envelope(self, fresh_db, monkeypatch):
         """Per-item ETAs use history speed; processing scales by progress."""
@@ -2068,6 +2191,103 @@ class TestFastestFirstFallback:
             {'sort_by': 'fastest_first', 'order': 'asc'}, current_user={})
         assert fresh_db.get_queue_item(short)['priority'] < fresh_db.get_queue_item(bigunknown)['priority']
 
+    def _two_items_one_profile(self, fresh_db, monkeypatch):
+        from app.api import queue_routes
+        from app import queue_maintenance
+        from app.scanner import profile_speed_fingerprint
+        monkeypatch.setattr(queue_routes, 'db', fresh_db)
+        monkeypatch.setattr(queue_maintenance, 'db', fresh_db)
+        pid = fresh_db.create_profile(name="AV1", codec='av1', encoder='svt_av1',
+                                      quality=28, audio_codec='aac')
+        return queue_routes, pid, profile_speed_fingerprint(fresh_db.get_profile(pid))
+
+    def test_speed_learned_per_pixel(self, fresh_db, monkeypatch):
+        """Once encodes record their source size and framerate, cost follows
+        pixels pushed: a 30-min 480p file beats a 10-min 4K60 one, though a
+        per-second-of-video ratio ranks them the other way round."""
+        queue_routes, pid, fp = self._two_items_one_profile(fresh_db, monkeypatch)
+        for i in range(5):   # 1080p24 at 0.5× realtime
+            fresh_db.add_history(file_path=f"/x/h{i}.mkv", profile_name="AV1", codec='av1',
+                                 encoding_time_seconds=600, duration_seconds=1200,
+                                 src_width=1920, src_height=1080, src_fps=24.0,
+                                 profile_fingerprint=fp)
+        sd = fresh_db.add_to_queue(
+            file_path="/x/sd.mkv", profile_id=pid, duration_seconds=1800,
+            target_specs={'codec': 'av1'},
+            current_specs={'width': 640, 'height': 480, 'framerate': 24.0, 'duration': 1800})
+        uhd = fresh_db.add_to_queue(
+            file_path="/x/uhd.mkv", profile_id=pid, duration_seconds=600,
+            target_specs={'codec': 'av1'},
+            current_specs={'width': 3840, 'height': 2160, 'framerate': 60.0, 'duration': 600})
+        queue_routes.prioritize_queue(
+            {'sort_by': 'fastest_first', 'order': 'asc'}, current_user={})
+        # 480p: 1800×24×0.31MP ≈ 13k MPF;  4K60: 600×60×8.3MP ≈ 299k MPF
+        assert fresh_db.get_queue_item(sd)['priority'] < fresh_db.get_queue_item(uhd)['priority']
+
+    def test_editing_profile_drops_its_old_speeds(self, fresh_db, monkeypatch):
+        """After a preset/quality edit only encodes under the new settings
+        speak for the profile; encodes from before fingerprints existed
+        (NULL) still count."""
+        _, pid, fp = self._two_items_one_profile(fresh_db, monkeypatch)
+        for i in range(10):   # under the old preset: 2.0×
+            fresh_db.add_history(file_path=f"/x/old{i}.mkv", profile_name="AV1", codec='av1',
+                                 encoding_time_seconds=2400, duration_seconds=1200,
+                                 profile_fingerprint='stale0000000')
+        assert pid not in fresh_db.get_encode_speed_stats()['by_profile']
+        for i in range(5):    # pre-fingerprint rows and current-settings rows: 0.5×
+            fresh_db.add_history(file_path=f"/x/new{i}.mkv", profile_name="AV1", codec='av1',
+                                 encoding_time_seconds=600, duration_seconds=1200,
+                                 profile_fingerprint=fp if i % 2 else None)
+        assert fresh_db.get_encode_speed_stats()['by_profile'][pid] == 0.5
+
+    def test_quality_search_time_added_until_searched(self, fresh_db, monkeypatch):
+        """The VMAF quality search runs before the encode clock. Its learned
+        cost is added to items that still need one, not to items whose
+        quality is already cached."""
+        from app.scanner import estimate_item_seconds, profile_speed_fingerprint
+        pid = fresh_db.create_profile(name="TQ", codec='av1', encoder='svt_av1',
+                                      quality=28, audio_codec='aac', target_vmaf=93)
+        fp = profile_speed_fingerprint(fresh_db.get_profile(pid))
+        for i in range(5):
+            fresh_db.add_history(file_path=f"/x/t{i}.mkv", profile_name="TQ", codec='av1',
+                                 encoding_time_seconds=600, duration_seconds=1200,
+                                 tq_search_seconds=300.0, profile_fingerprint=fp)
+        stats = fresh_db.get_encode_speed_stats()
+        item = {'profile_id': pid, 'duration_seconds': 1200,
+                'target_specs': {'codec': 'av1'}, 'current_specs': {}}
+        searched = dict(item, tq_quality=27)
+        assert estimate_item_seconds(searched, stats) == 600
+        assert estimate_item_seconds(item, stats) == 900
+
+    def test_speed_learned_per_profile(self, fresh_db, monkeypatch):
+        """Two profiles can share a codec yet differ 2.5× in speed (real
+        library, Nov 2026: 0.32× vs 0.82× realtime, both AV1). A 30-min
+        episode on the fast profile finishes before a 20-min one on the slow
+        profile, so it must rank first."""
+        from app.api import queue_routes
+        from app import queue_maintenance
+        monkeypatch.setattr(queue_routes, 'db', fresh_db)
+        monkeypatch.setattr(queue_maintenance, 'db', fresh_db)
+        fast = fresh_db.create_profile(name="Fast AV1", codec='av1', encoder='svt_av1',
+                                       quality=30, audio_codec='aac')
+        slow = fresh_db.create_profile(name="Slow AV1", codec='av1', encoder='svt_av1',
+                                       quality=24, audio_codec='aac')
+        for i in range(5):
+            fresh_db.add_history(file_path=f"/x/f{i}.mkv", profile_name="Fast AV1",
+                                 encoding_time_seconds=360, duration_seconds=1200, codec='av1')
+            fresh_db.add_history(file_path=f"/x/s{i}.mkv", profile_name="Slow AV1",
+                                 encoding_time_seconds=2400, duration_seconds=1200, codec='av1')
+
+        long_fast = fresh_db.add_to_queue(file_path="/x/ep30.mkv", profile_id=fast,
+                                          duration_seconds=1800, target_specs={'codec': 'av1'})
+        short_slow = fresh_db.add_to_queue(file_path="/x/ep20.mkv", profile_id=slow,
+                                           duration_seconds=1200, target_specs={'codec': 'av1'})
+
+        queue_routes.prioritize_queue(
+            {'sort_by': 'fastest_first', 'order': 'asc'}, current_user={})
+        # 1800s × 0.3 = 9 min  vs  1200s × 2.0 = 40 min
+        assert fresh_db.get_queue_item(long_fast)['priority'] < fresh_db.get_queue_item(short_slow)['priority']
+
 
 # ---------------------------------------------------------------------------
 # Scan-root path-exists detection (Patch 44)
@@ -3114,6 +3334,18 @@ class TestUpscaleCostModel:
         # Disabled plan or unknown dimensions -> no work
         assert upscale_work_mpf(self.SD, json.dumps({'enabled': False})) == 0.0
         assert upscale_work_mpf({}, plan) == 0.0
+
+    def test_work_mpf_ignores_timebase_framerate(self):
+        """ffprobe sometimes reports a container timebase (90000) as the
+        framerate. Taken literally it priced a 14-minute clip at 3,706h;
+        treat it like a missing rate (24fps). Real high rates still count."""
+        from app.scanner import upscale_work_mpf
+
+        plan = json.dumps({'enabled': True, 'factor': 2})
+        bogus = dict(self.SD, framerate=90000.0)
+        assert upscale_work_mpf(bogus, plan) == upscale_work_mpf(self.SD, plan)
+        hfr = dict(self.SD, framerate=120.0)
+        assert abs(upscale_work_mpf(hfr, plan) / upscale_work_mpf(self.SD, plan) - 5.0) < 1e-6
 
     def test_short_4k_upscale_outranks_long_sd_upscale(self):
         """The bug this replaces: a duration-based ratio ranked a 2-hour SD

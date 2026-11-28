@@ -210,6 +210,11 @@ async function applyQueuePriority() {
         if (result) {
             const auto = params.sort_by !== 'default' ? ' — re-applied after each encode' : '';
             showMessage(`✓ ${result.message}${auto}`, 'success');
+            // Show the order just applied — a leftover column sort (say
+            // Duration ▼) would otherwise hide it behind the longest files.
+            queueSortField = 'priority';
+            queueSortDir = 'asc';
+            queuePage = 1;
             loadQueue();
         }
     } finally {

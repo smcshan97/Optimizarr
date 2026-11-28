@@ -161,22 +161,26 @@ def compute_pending_eta(speed_stats: Optional[dict] = None) -> tuple:
         speed_stats = db.get_encode_speed_stats()
     total_eta = 0.0
     unknown = 0
-    # Plain encodes aggregate cleanly by codec — one SQL group per codec.
+    # Profiles priced per item: their speed is per-pixel, or a quality search
+    # adds a fixed cost — neither survives summing durations.
+    per_item = (set(speed_stats.get('by_profile_spmpf') or {})
+                | set(speed_stats.get('by_profile_tq_seconds') or {}))
+    # Other plain encodes aggregate cleanly — one SQL group per codec/profile.
     for group in db.get_pending_duration_by_codec():
         if group['codec'] == 'jpegxl':          # photos: no duration, ~constant cost
             from app.photos import PHOTO_SECONDS_ESTIMATE
             total_eta += (group['unknown_count'] or 0) * PHOTO_SECONDS_ESTIMATE
             continue
         unknown += group['unknown_count'] or 0
-        if group.get('preprocessed'):
+        if group.get('preprocessed') or group.get('profile_id') in per_item:
             continue
         est = estimate_encode_seconds(
-            group['total_duration'], group['codec'] or None, speed_stats)
+            group['total_duration'], group['codec'] or None, speed_stats,
+            profile_id=group.get('profile_id'))
         if est:
             total_eta += est
-    # Upscale/stereo items cost by output pixels, not duration, so they can't
-    # be summed as a group. There are rarely many of them.
-    for item in db.get_pending_preprocessed_items():
+    # Upscale/stereo items (cost by output pixels) and per-item profiles.
+    for item in db.get_pending_preprocessed_items(per_item):
         est = estimate_item_seconds(item, speed_stats)
         if est:
             total_eta += est

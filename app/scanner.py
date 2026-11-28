@@ -838,13 +838,32 @@ def probe_last_video_pts(file_path: str, start_seconds: float = 0.0,
         return None
 
 
+# Profile settings that change how fast an encode runs. Editing any of these
+# makes the profile's past speeds stale; a rename or default toggle does not.
+_SPEED_PROFILE_FIELDS = ('codec', 'encoder', 'preset', 'quality', 'two_pass',
+                         'resolution', 'framerate', 'custom_args', 'enable_filters',
+                         'denoise', 'film_grain', 'hw_accel_enabled',
+                         'target_vmaf', 'max_bitrate_kbps')
+
+
+def profile_speed_fingerprint(profile) -> str:
+    """Short hash of a profile's speed-relevant settings, stored with each
+    encode so speeds learned under old settings stop counting after an edit."""
+    import hashlib
+    profile = profile or {}
+    canon = json.dumps({k: profile.get(k) for k in _SPEED_PROFILE_FIELDS},
+                       sort_keys=True, default=str)
+    return hashlib.sha1(canon.encode()).hexdigest()[:12]
+
+
 def estimate_encode_seconds(duration_seconds, target_codec, speed_stats,
-                            preprocessed: bool = False) -> Optional[float]:
+                            preprocessed: bool = False,
+                            profile_id=None) -> Optional[float]:
     """Estimate wall-clock encode time for a video.
 
     duration × speed ratio (encode seconds per video second), using the
-    learned median for the target codec, falling back to the overall
-    median across all codecs, then to 1.0× realtime when there's no
+    learned median for the item's profile, then its target codec, then the
+    overall median across all codecs, then 1.0× realtime when there's no
     history at all. Returns None when the video duration is unknown —
     callers should sort those last rather than guessing.
 
@@ -860,6 +879,8 @@ def estimate_encode_seconds(duration_seconds, target_codec, speed_stats,
     if speed_stats:
         if preprocessed:
             ratio = speed_stats.get('preprocessed')
+        elif profile_id is not None:
+            ratio = (speed_stats.get('by_profile') or {}).get(profile_id)
         if ratio is None:
             ratio = (speed_stats.get('by_codec') or {}).get(target_codec)
         if ratio is None:
@@ -930,18 +951,32 @@ def upscale_work_mpf(specs, upscale_plan) -> float:
     plan = _plan_dict(upscale_plan)
     if not plan.get('enabled'):
         return 0.0
+    factor = float(plan.get('factor') or 2)
+    return source_work_mpf(specs) * factor * factor
+
+
+def source_work_mpf(specs) -> float:
+    """Megapixel-frames in the source: duration × fps × width × height.
+
+    What an encoder chews through — a 4K60 minute is ~50× a 480p24 one.
+    Returns 0.0 when the dimensions or duration are unknown.
+    """
     specs = _plan_dict(specs)
-    width = float(specs.get('width') or 0)
-    height = float(specs.get('height') or 0)
-    duration = float(specs.get('duration') or 0)
+    try:
+        width = float(specs.get('width') or 0)
+        height = float(specs.get('height') or 0)
+        duration = float(specs.get('duration') or 0)
+        fps = float(specs.get('framerate') or 0)
+    except (TypeError, ValueError):
+        return 0.0
     if width <= 0 or height <= 0 or duration <= 0:
         return 0.0
     # Missing framerate is common on odd containers; 24fps under-counts a
-    # 60fps source rather than inventing a wild number.
-    fps = float(specs.get('framerate') or 0) or 24.0
-    factor = float(plan.get('factor') or 2)
-    out_megapixels = (width * factor) * (height * factor) / 1_000_000.0
-    return duration * fps * out_megapixels
+    # 60fps source rather than inventing a wild number. Same for a rate no
+    # video has — ffprobe can hand back a timebase (90000) instead.
+    if not 0 < fps <= 240:
+        fps = 24.0
+    return duration * fps * width * height / 1_000_000.0
 
 
 def estimate_item_seconds(item, speed_stats) -> Optional[float]:
@@ -970,6 +1005,7 @@ def estimate_item_seconds(item, speed_stats) -> Optional[float]:
     if isinstance(target, str):
         target = _plan_dict(target)
     codec = target.get('codec') if isinstance(target, dict) else None
+    profile_id = item.get('profile_id')
 
     upscale_plan = _plan_dict(item.get('upscale_plan'))
     stereo_plan = _plan_dict(item.get('stereo_plan'))
@@ -977,10 +1013,22 @@ def estimate_item_seconds(item, speed_stats) -> Optional[float]:
     has_stereo = bool(stereo_plan.get('enabled'))
 
     if not has_upscale and not has_stereo:
-        return estimate_encode_seconds(duration, codec, speed_stats)
+        # A VMAF quality search still to run costs its learned time on top.
+        search = 0.0
+        if not item.get('tq_quality'):
+            search = ((speed_stats or {}).get('by_profile_tq_seconds') or {}).get(profile_id) or 0.0
+        # Per-pixel speed when this profile has learned one and the source
+        # size is known; else the per-second-of-video ratio.
+        spmpf = ((speed_stats or {}).get('by_profile_spmpf') or {}).get(profile_id)
+        work = source_work_mpf(dict(specs, duration=duration)) if spmpf else 0.0
+        if work > 0:
+            return work * spmpf + search
+        return estimate_encode_seconds(duration, codec, speed_stats,
+                                       profile_id=profile_id) + search
 
     # HandBrake still has to run afterwards, on bigger frames.
-    encode_part = estimate_encode_seconds(duration, codec, speed_stats) or 0.0
+    encode_part = estimate_encode_seconds(duration, codec, speed_stats,
+                                          profile_id=profile_id) or 0.0
     factor = float(upscale_plan.get('factor') or 1) if has_upscale else 1.0
     encode_part *= max(1.0, factor ** 2)
 
