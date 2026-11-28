@@ -136,6 +136,31 @@ class TestNeedsEncoding:
 # _estimate_savings
 # ---------------------------------------------------------------------------
 
+_LEARN_SECONDS = 1800
+
+
+def _sized(mbps):
+    """Bytes of a 30-minute file at ``mbps`` (whole-file bitrate)."""
+    return int(mbps * 1e6 / 8 * _LEARN_SECONDS)
+
+
+def _specs(size, mbps):
+    return {'duration': _LEARN_SECONDS, 'bit_rate': int(mbps * 1e6 * 0.9),
+            'codec': 'h264'}
+
+
+def _learn(db, n, mbps, ratio, profile_name='P', codec='av1'):
+    """n finished plain encodes of 30-minute ``mbps`` sources that came out
+    at ``ratio`` × the source."""
+    orig = _sized(mbps)
+    new = int(orig * ratio)
+    for _ in range(n):
+        db.add_history(file_path='/x/a.mkv', profile_name=profile_name,
+                       original_size_bytes=orig, new_size_bytes=new,
+                       savings_bytes=orig - new, encoding_time_seconds=_LEARN_SECONDS,
+                       codec=codec, duration_seconds=_LEARN_SECONDS)
+
+
 class TestEstimateSavings:
     def test_same_codec_zero(self, scanner):
         assert scanner._estimate_savings(1_000_000_000, 'h264', 'h264') == 0
@@ -221,6 +246,85 @@ class TestEstimateSavings:
         b = scanner._estimate_savings(1_000_000_000, 'h264', 'av1',
                                       profile={'quality': 40, 'target_vmaf': 95})
         assert a == b == 400_000_000
+
+    def test_estimate_learns_from_history_by_source_bitrate(
+            self, scanner, fresh_db, monkeypatch):
+        """Since Oct 20, low-bitrate sources here mostly grow under AV1
+        (1-2 Mbps: -11% on average) while high-bitrate ones shrink a lot
+        (8-12 Mbps: +62%). With enough encodes in a source's bitrate band,
+        the estimate follows the profile's measured output/source ratio
+        instead of the flat 0.60 — growing ones come out negative."""
+        import app.scanner as sc
+        monkeypatch.setattr(sc, 'db', fresh_db)
+        pid = fresh_db.create_profile(name='P', codec='av1', encoder='svt_av1_10bit', audio_codec='aac',
+                                      quality=28, target_vmaf=95)
+        profile = fresh_db.get_profile(pid)
+        _learn(fresh_db, 12, mbps=1.5, ratio=1.2)
+        _learn(fresh_db, 12, mbps=10, ratio=0.35)
+        lean = _sized(1.5)
+        assert scanner._estimate_savings(lean, 'h264', 'av1', current_specs=_specs(lean, 1.5),
+                                         profile=profile) == pytest.approx(-0.2 * lean, rel=0.01)
+        rich = _sized(10)
+        assert scanner._estimate_savings(rich, 'h264', 'av1', current_specs=_specs(rich, 10),
+                                         profile=profile) == pytest.approx(0.65 * rich, rel=0.01)
+
+    def test_upscale_jobs_keep_the_flat_ratio(self, scanner, fresh_db, monkeypatch):
+        """The ratio is learned from plain encodes; an upscale's output says
+        nothing of it, so upscale estimates don't use it."""
+        import json
+        import app.scanner as sc
+        monkeypatch.setattr(sc, 'db', fresh_db)
+        pid = fresh_db.create_profile(name='P', codec='av1', encoder='svt_av1_10bit', audio_codec='aac',
+                                      quality=28, target_vmaf=95)
+        size = _sized(1.5)
+        plan = json.dumps({'enabled': True, 'source_height': 480, 'target_height': 1080})
+        estimate = lambda: scanner._estimate_savings(
+            size, 'h264', 'av1', current_specs=_specs(size, 1.5),
+            profile=fresh_db.get_profile(pid), upscale_plan=plan)
+        flat = estimate()
+        _learn(fresh_db, 12, mbps=1.5, ratio=1.2)
+        assert estimate() == flat < 0
+
+    def test_too_few_encodes_keep_the_flat_ratio(self, scanner, fresh_db, monkeypatch):
+        import app.scanner as sc
+        monkeypatch.setattr(sc, 'db', fresh_db)
+        pid = fresh_db.create_profile(name='P', codec='av1', encoder='svt_av1_10bit', audio_codec='aac',
+                                      quality=28, target_vmaf=95)
+        size = _sized(1.5)
+        estimate = lambda: scanner._estimate_savings(
+            size, 'h264', 'av1', current_specs=_specs(size, 1.5), profile=fresh_db.get_profile(pid))
+        flat = estimate()
+        _learn(fresh_db, 9, mbps=1.5, ratio=1.2)
+        assert estimate() == flat > 0
+
+    def test_encodes_before_conversions_were_kept_are_ignored(
+            self, scanner, fresh_db, monkeypatch):
+        """Before 2026-10-20 a conversion that grew was discarded and never
+        reached history, so those rows overstate savings."""
+        import app.scanner as sc
+        monkeypatch.setattr(sc, 'db', fresh_db)
+        pid = fresh_db.create_profile(name='P', codec='av1', encoder='svt_av1_10bit', audio_codec='aac',
+                                      quality=28, target_vmaf=95)
+        size = _sized(1.5)
+        estimate = lambda: scanner._estimate_savings(
+            size, 'h264', 'av1', current_specs=_specs(size, 1.5), profile=fresh_db.get_profile(pid))
+        flat = estimate()
+        _learn(fresh_db, 12, mbps=1.5, ratio=1.2)
+        with fresh_db.get_connection() as conn:
+            conn.execute("UPDATE history SET completed_at = '2026-09-30 12:00:00'")
+        assert estimate() == flat > 0
+
+    def test_other_profiles_of_the_codec_fill_in(self, scanner, fresh_db, monkeypatch):
+        """A profile with no encodes in a band borrows the band's ratio from
+        every profile encoding to the same codec."""
+        import app.scanner as sc
+        monkeypatch.setattr(sc, 'db', fresh_db)
+        fresh_db.create_profile(name='Old', codec='av1', encoder='svt_av1_10bit', quality=28, audio_codec='aac')
+        new = fresh_db.create_profile(name='New', codec='av1', encoder='svt_av1_10bit', quality=30, audio_codec='aac')
+        _learn(fresh_db, 12, mbps=10, ratio=0.35, profile_name='Old')
+        size = _sized(10)
+        assert scanner._estimate_savings(size, 'h264', 'av1', current_specs=_specs(size, 10),
+                                         profile=fresh_db.get_profile(new)) == pytest.approx(0.65 * size, rel=0.01)
 
     def test_bitrate_based_estimate(self, scanner):
         """When bitrate and duration are available, use them."""

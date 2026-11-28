@@ -35,6 +35,8 @@ class HistoryMixin:
                 1 if kwargs.get('preprocessed') else 0,
                 kwargs.get('pre_work_mpf', 0) or 0,
             ) + metrics)
+            # A new result can move a band's output ratio: learn afresh.
+            self._output_ratio_cache = None
             return cursor.lastrowid
     
     # Sanity bounds for plain-encode speed ratios. History rows written
@@ -179,6 +181,62 @@ class HistoryMixin:
             'pre_seconds_per_mpf': _stats.median(pre_mpf) if pre_mpf else None,
             'pre_mpf_samples': len(pre_mpf),
         }
+
+    # Size learning leaves out encodes finished before this date: until then
+    # a conversion that came out bigger was discarded (1b986ea, ADR 0001)
+    # and never reached history, so those rows overstate savings.
+    SIZE_LEARNING_SINCE = '2026-10-20'
+    _OUTPUT_RATIO_TTL = 600.0
+
+    def get_output_ratio_stats(self) -> Dict:
+        """Output size / source size of plain encodes, by source-bitrate band
+        (scanner.bitrate_band of the whole file's Mbps).
+
+        Returns {'by_profile': {(profile_id, band): (ratio, n)},
+                 'by_codec': {(target_codec, band): (ratio, n)}}, where ratio
+        is the band's total output bytes / total source bytes (whole files,
+        audio included): what predicts the bytes a queue will free. A
+        profile counts only encodes made under its current settings, as for
+        speed. Cached for a few minutes; add_history clears it.
+        """
+        import time as _time
+        from app.scanner import bitrate_band, profile_speed_fingerprint
+        cached = getattr(self, '_output_ratio_cache', None)
+        if cached and _time.monotonic() - cached[0] < self._OUTPUT_RATIO_TTL:
+            return cached[1]
+        with self.get_read_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT h.codec, h.original_size_bytes, h.new_size_bytes,
+                       h.duration_seconds, h.profile_fingerprint, p.id AS profile_id
+                FROM history h
+                LEFT JOIN profiles p ON p.name = h.profile_name
+                WHERE COALESCE(h.preprocessed, 0) = 0
+                  AND h.original_size_bytes > 0 AND h.new_size_bytes > 0
+                  AND h.duration_seconds > 0 AND h.completed_at >= ?
+            """, (self.SIZE_LEARNING_SINCE,))
+            rows = cursor.fetchall()
+            cursor.execute("SELECT * FROM profiles")
+            current_fp = {p['id']: profile_speed_fingerprint(dict(p))
+                          for p in cursor.fetchall()}
+        sums: Dict[str, Dict] = {'by_profile': {}, 'by_codec': {}}
+        for row in rows:
+            band = bitrate_band(row['original_size_bytes'] * 8
+                                / row['duration_seconds'] / 1e6)
+            keys = [('by_codec', (row['codec'] or '', band))]
+            stale = (row['profile_fingerprint'] is not None and
+                     row['profile_fingerprint'] != current_fp.get(row['profile_id']))
+            if row['profile_id'] is not None and not stale:
+                keys.append(('by_profile', (row['profile_id'], band)))
+            for group, key in keys:
+                acc = sums[group].setdefault(key, [0, 0, 0])
+                acc[0] += row['new_size_bytes']
+                acc[1] += row['original_size_bytes']
+                acc[2] += 1
+        stats = {group: {key: (acc[0] / acc[1], acc[2]) for key, acc in d.items()}
+                 for group, d in sums.items()}
+        self._output_ratio_cache = (_time.monotonic(), stats)
+        return stats
 
     def get_pending_duration_by_codec(self) -> List[Dict]:
         """Sum of video durations for pending queue items, per target codec
