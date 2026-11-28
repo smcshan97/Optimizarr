@@ -31,6 +31,10 @@ TRIGGERS = [
      "`library-stats`) rather than guessing."),
     (r"\b(how many|what percent|median|average|on (my|this) library|stats?)\b",
      "Needs real numbers: query the live DB read-only with `library-stats`."),
+    (r"\b(working as (expected|intended)|is it (working|doing)|overnight|"
+     r"since (last night|yesterday|this morning)|how did it (go|do))\b",
+     "Checking the running app: `library-stats` → \"Checking the running app\" (logs are "
+     "local time, DB is UTC; confirm which commit the app booted on)."),
     (r"\b(refactor\w*|clean ?up|messy|tangled|hard to change|architecture|restructure|"
      r"split (up )?(encoder|the file))\b",
      "Design work: `codebase-design` vocabulary; `improve-codebase-architecture` for a "

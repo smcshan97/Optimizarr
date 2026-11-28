@@ -44,6 +44,29 @@ SELECT json_extract(current_specs, '$.codec') AS codec, count(*),
   FROM queue WHERE status = 'pending' GROUP BY codec ORDER BY 2 DESC;
 ```
 
+## Checking the running app
+
+For "is X working since last night?", read the app's own record next to the DB:
+
+- **Logs**: `logs/optimizarr.log` (rotated `.1`, `.2`…) holds boots (`Optimizarr v… starting`), `Transcode complete: … % space saved`, `Recovered N interrupted item(s)` and queue checks; `logs/devlog.jsonl` holds per-job events. Log times are **local**; DB timestamps (`completed_at`, `started_at`) are **UTC**, five hours ahead in winter.
+- **Which code it runs**: compare the process start time with commit times — a commit made after the boot isn't running yet.
+  ```powershell
+  Get-CimInstance Win32_Process -Filter "name='python.exe'" | Select ProcessId,CreationDate
+  ```
+  ```bash
+  git log -8 --format='%h %ci %s'
+  ```
+- **Replaying app logic** (a sort, an estimate) on live data: never import `app` against `data/optimizarr.db` — module init can write. Back the DB up to a scratch copy and point the app at it, from the repo root:
+  ```bash
+  "/c/Python314/python.exe" -c "import sqlite3; s=sqlite3.connect('file:data/optimizarr.db?mode=ro',uri=True); d=sqlite3.connect('$SCRATCH/live.db'); s.backup(d)"
+  OPTIMIZARR_DB_PATH="$SCRATCH/live.db" PYTHONPATH=. "/c/Python314/python.exe" - <<'EOF'
+  from app.database import db
+  from app import queue_maintenance as qm
+  EOF
+  ```
+  For the code an older boot ran: `git archive <sha> app | tar -x -C "$SCRATCH/old"`, then run from there with `PYTHONPATH=.`.
+- **Encode-time estimates**: `estimate_accuracy.py` (beside this file) scores predicted vs actual for a history range, learning after each encode as the app does — `--from ID` or `--since DATE`, `--at SHA` for an older estimator, `--cold` to predict from earlier history only. Replaying encodes made under different profile settings (e.g. an old Auto preset) scores the fallback estimator, since those rows no longer count for the profile.
+
 ## Reporting
 
 Give the query alongside the result, with the row count and date range it covers, so a number quoted in a commit or code comment ("measured on this library: …") can be re-run later. Say when a sample is small (the history table can be thin after a reset).

@@ -13,6 +13,7 @@ Reach for these project skills (`.claude/skills/`) on your own when the situatio
 | Changing when an encode is kept, skipped, replaced or re-queued | `encode-policy` |
 | Adding, removing or changing a setting | `optimizarr-setting` |
 | A threshold, default or claim needs real numbers | `library-stats` |
+| Checking how the running app behaved (overnight, since a change) | `library-stats` → "Checking the running app" |
 | Choosing a preset, quality, encoder, grain or bitrate cap | `encode-experiment` |
 | A goal, policy or feature is underspecified | `grill-with-docs` (skip for concrete, small requests) |
 | A term is fuzzy, or the user corrects what something means | `domain-modeling`: update `GLOSSARY.md` / add an ADR in the same turn |
