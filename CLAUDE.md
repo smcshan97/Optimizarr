@@ -1,6 +1,6 @@
 # Optimizarr
 
-Optimizarr's goal is a **uniform library**, not smaller files — see `docs/adr/0001-uniform-library-over-smaller-files.md`. Domain terms are in `GLOSSARY.md`; use them, and read both before changing encode, queue or upscale behaviour.
+Optimizarr's goal is a **uniform library**, not smaller files — see `docs/adr/0001-uniform-library-over-smaller-files.md`. Domain terms are in `GLOSSARY.md`; use them, and read both before changing encode, queue or upscale behaviour. Open work, in priority order, is in `TODO.md`.
 
 ## Skill triggers
 
